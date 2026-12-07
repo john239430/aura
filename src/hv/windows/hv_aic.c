@@ -197,7 +197,12 @@ void hv_native_aic_enter_cpu(void)
          * TALL1, IMO, and the carrier VI path permanently.
          */
         msr(ICH_VMCR_EL2, BIT(1));
-        msr(ICH_HCR_EL2, BIT(0) | BIT(12));
+        /*
+         * T8132 keeps unmodified Windows on the emulated CPU interface for good
+         * (HV_EMULATED_GIC_CPUIF_CHIP in hv_exc.c), so trap the common registers
+         * (TC: CTLR, PMR, RPR, DIR, SGI*R) and Group 0 (TALL0) as well as Group 1.
+         */
+        msr(ICH_HCR_EL2, BIT(0) | BIT(12) | (chip_id == T8132 ? (BIT(10) | BIT(11)) : 0));
     } else {
         msr(ICH_HCR_EL2, 0);
     }

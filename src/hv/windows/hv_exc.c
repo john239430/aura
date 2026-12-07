@@ -41,6 +41,31 @@ extern spinlock_t bhl;
  * low userspace stack after ExitBootServices must never be canonicalized.
  */
 static bool t8142_sp_el0_repair_logged[MAX_CPUS];
+#endif
+
+/*
+ * SoCs without the architectural PMUv3 register bank: PMCR_EL0, PMCCNTR_EL0 and
+ * the rest are UNDEFINED at EL1 and cannot be trapped to EL2, so an unmodified
+ * Mu or Windows binary that reads one takes an EL1 Undefined Instruction
+ * exception. T8132 is one: Windows Boot Manager 26300 reads PMCCNTR_EL0 at
+ * bootmgfw+0x3EDD4 (J715, 2026-11-23), and Mu's vector then double-faulted on
+ * a truncated SP_EL0, the same symptom T8142 has. The opt-in guest compatibility
+ * machinery (vector redirect, PMU site rewrites, SP_EL0 repair) applies to both;
+ * the emulated GIC CPU interface stays T8142-only, since T8132 has ICC_*.
+ */
+#define HV_ABSENT_PMU_CHIP() (chip_id == T8142 || chip_id == T8132)
+
+/*
+ * The standalone emulated GICv3 CPU interface (gic_cpuif[]) is what carries
+ * unmodified Windows' clock: NT's clockint.c arms the GTDT timer and waits three
+ * seconds for its interrupt, else bugchecks 0x5C/0x110 with STATUS_UNSUCCESSFUL.
+ * T8142 reaches the model through rewritten absent-register sites; T8132 has a
+ * real ICC_* file, so hv_native_aic_enter_cpu() traps it with ICH_HCR_EL2.TC|TALL0|
+ * TALL1 instead. Without the model, J715 WinPE 26300 hit exactly that bugcheck
+ * after acknowledging one carrier tick it could never complete (2026-11-23).
+ */
+#define HV_EMULATED_GIC_CPUIF_CHIP() (chip_id == T8142 || chip_id == T8132)
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 static bool t8142_sysreg_assist_logged;
 #endif
 
@@ -1573,6 +1598,22 @@ static void hv_update_fiq(struct exc_info *ctx)
             PERCPU(carrier_stack_ready))
             PERCPU(carrier_timer_ready) = true;
 
+        /*
+         * T8132 runs unmodified Windows on this carrier for good: a stock image
+         * carries no AIC HAL extension to report LocalUnit (step 35), and NT drives
+         * the virtual timer, whose CTL/CVAL writes EL2 cannot trap on this SoC
+         * (no usable ECV), so the trapped-write proof taken in
+         * hv_timer_reflect_guest_rearm() never arrives either. J715 WinPE 26300,
+         * 2026-11-23: grp1=1, stack ready, timer latch 0, one CNTV FIQ held masked,
+         * no IAR for 20 s, then ntoskrnl halted. The KPCR/exception-stack
+         * validator plus the guest's own Group 1 enable is the proof available;
+         * delivery below still requires a live x18 at the moment of injection.
+         * Boot CPU only, like the step-35 override.
+         */
+        if (chip_id == T8132 && smp_id() == boot_cpu_idx && PERCPU(carrier_stack_ready) &&
+            hv_vgic3_get_igrpen1())
+            PERCPU(carrier_timer_ready) = true;
+
         if (!PERCPU(carrier_timer_ready) ||
             (!hv_vgic3_get_igrpen1() && !hv_native_aic_carrier_local_ready()) || ctx == NULL ||
             ctx->regs[18] == 0) {
@@ -2267,7 +2308,7 @@ static u32 gic_cpuif_eoi_count[MAX_CPUS];
 
 static struct hv_gic_cpuif *hv_gic_cpuif_this(void)
 {
-    if (chip_id != T8142)
+    if (!HV_EMULATED_GIC_CPUIF_CHIP())
         return NULL;
 
     u64 cpu = smp_id();
@@ -2637,7 +2678,7 @@ static bool hv_handle_native_aic_carrier_cpuif(u64 reg, bool is_read, u64 rt, u6
 
 static bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool probe)
 {
-    if (chip_id != T8142)
+    if (!HV_EMULATED_GIC_CPUIF_CHIP())
         return false;
 
     u64 cpu = smp_id();
@@ -2955,7 +2996,7 @@ bool hv_handle_t8142_sysreg_assist(u32 instruction, u64 input, u64 *output)
     /* Preserve the software PMU's timer scale and epoch without constructing
      * generic scratch for this exact read. GIC carrier paths still need the
      * generic zeroed register array, including non-destination registers. */
-    if (chip_id == T8142 && !cpu_features->apple_sysregs_unlocked &&
+    if (HV_ABSENT_PMU_CHIP() && !cpu_features->apple_sysregs_unlocked &&
         (instruction & 0xffffffe0U) == 0xd53b9d00U) { /* MRS Xt, PMCCNTR_EL0 */
         u64 value = hv_host_counter();
         if (output)
@@ -3192,6 +3233,26 @@ static bool hv_replay_vector_insn(struct exc_info *ctx, u64 vec_va, u32 insn, bo
         return true;
     }
 
+    /*
+     * MSR SPSel, Xt / MSR SPSel, #imm -- ArmPkg's (Mu's) current-EL SPx vector
+     * opens with "msr SPSel, xzr" to move onto SP_EL0.  Without a replay that
+     * slot stayed unredirected ("cannot replay 0xd518421f"), so an absent-
+     * register access made at EL1h reached Mu unemulated: Windows Boot Manager
+     * 26300's PMCCNTR_EL0 read on T8132 (J715, 2026-11-23).  The instruction
+     * only selects the stack pointer: reproduce it in the guest's saved
+     * PSTATE.SP (M[0] for EL1) and resume at the next vector instruction.
+     */
+    if ((insn & ~0x1fU) == 0xd5184200U || (insn & 0xfffff0ffU) == 0xd50040bfU) {
+        if (perform) {
+            u64 sel = (insn & ~0x1fU) == 0xd5184200U ? (rt == 31 ? 0 : ctx->regs[rt])
+                                                     : (insn >> 8) & 0xf;
+
+            ctx->spsr = (ctx->spsr & ~1ULL) | (sel & 1);
+            ctx->elr = vec_va + sizeof(u32);
+        }
+        return true;
+    }
+
     /* MRS Xt, <one of the exception-state registers a vector prologue reads> */
     switch (insn & ~0x1fU) {
         case 0xd5384020U: /* ELR_EL1  */
@@ -3400,7 +3461,7 @@ void hv_verify_t8142_undef_vectors(void)
     if (!hv_windows_guest_compat_enabled())
         return;
 
-    if (chip_id != T8142)
+    if (!HV_ABSENT_PMU_CHIP())
         return;
 
     for (u32 i = 0; i < t8142_undef_vec_count; i++) {
@@ -4001,7 +4062,7 @@ static bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
     if (!hv_windows_guest_compat_enabled())
         return false;
 
-    if (chip_id != T8142)
+    if (!HV_ABSENT_PMU_CHIP())
         return false;
     u32 imm = ctx->esr & 0xffff;
 
@@ -4206,7 +4267,7 @@ static void hv_report_t8142_current_process(struct exc_info *ctx)
     static char seen[24][16];
     static u32 seen_count;
 
-    if (chip_id != T8142 || !t8142_kernel_base)
+    if (!HV_ABSENT_PMU_CHIP() || !t8142_kernel_base)
         return;
 
     /* x18 is only the KPCR in kernel mode; in user mode it is the TEB. */
@@ -4321,7 +4382,7 @@ bool hv_recover_t8142_sysreg_undef(struct exc_info *ctx)
     u32 insn = 0;
     u64 fault_pc = 0;
 
-    if (chip_id != T8142)
+    if (!HV_ABSENT_PMU_CHIP())
         return false;
 
     /*
@@ -4472,7 +4533,7 @@ static void hv_scan_guest_modules(void)
     if (!hv_windows_guest_compat_enabled())
         return;
 
-    if (chip_id != T8142 || !t8142_kernel_base)
+    if (!HV_ABSENT_PMU_CHIP() || !t8142_kernel_base)
         return;
 
     u64 head = t8142_kernel_base + HV_NT_PSLOADEDMODULELIST_RVA;
@@ -4548,7 +4609,7 @@ void hv_check_t8142_bugcheck(void)
 {
     static bool reported;
 
-    if (chip_id != T8142 || reported || !t8142_kernel_base)
+    if (!HV_ABSENT_PMU_CHIP() || reported || !t8142_kernel_base)
         return;
 
     u64 pa = hv_translate(t8142_kernel_base + HV_NT_KIBUGCHECKDATA_RVA, false, false, NULL);
@@ -4678,7 +4739,7 @@ void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx)
     u64 off, sp, x18;
     const char *name;
 
-    if (chip_id != T8142 || !__atomic_load_n(&t8142_bugcheck_seen, __ATOMIC_ACQUIRE) ||
+    if (!HV_ABSENT_PMU_CHIP() || !__atomic_load_n(&t8142_bugcheck_seen, __ATOMIC_ACQUIRE) ||
         cpu >= 64 || (__atomic_load_n(&bugstack_done_mask, __ATOMIC_ACQUIRE) & BIT(cpu)))
         return;
     if (mode != 4 && mode != 5) /* EL1t / EL1h only: user stacks name nothing */
@@ -4795,7 +4856,7 @@ void hv_track_t8142_undef_vector(struct exc_info *ctx)
 
     UNUSED(ctx);
 
-    if (chip_id != T8142)
+    if (!HV_ABSENT_PMU_CHIP())
         return;
 
     /*
@@ -6179,7 +6240,7 @@ static void hv_exc_exit(struct exc_info *ctx)
     __atomic_or_fetch(&hv_cpus_in_guest, BIT(smp_id()), __ATOMIC_ACQUIRE);
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
-    if (hv_windows_guest_compat_enabled() && chip_id == T8142 && hv_native_aic_mu_timer_active() &&
+    if (hv_windows_guest_compat_enabled() && HV_ABSENT_PMU_CHIP() && hv_native_aic_mu_timer_active() &&
         !(ctx->sp[0] & 0xffffffff00000000ULL) && (ctx->sp[1] & 0xffffffff00000000ULL)) {
         u64 truncated_sp = ctx->sp[0];
         ctx->sp[0] |= ctx->sp[1] & 0xffffffff00000000ULL;
@@ -6943,3 +7004,49 @@ void hv_exc_serr(struct exc_info *ctx)
     hv_exc_exit(ctx);
     hv_wdt_breadcrumb('e');
 }
+
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+/*
+ * T8132 bring-up probe for unmodified Windows (stock WinPE has no Aurora AIC HAL
+ * extension, so it never leaves the startup carrier). One line per second from the
+ * boot CPU's housekeeping tick once Mu's ExitBootServices has been observed: where
+ * the guest is, whether its KPCR (x18) is live, both EL1 timers against the counter,
+ * the carrier's readiness latches and how many timer FIQs / carrier IRQs flowed.
+ * Read-only; it changes no delivery decision.
+ */
+void hv_report_t8132_windows_state(struct exc_info *ctx)
+{
+    static u64 last;
+    u64 freq = mrs(CNTFRQ_EL0);
+    u64 now = hv_host_counter();
+
+    if (chip_id != T8132 || !freq || !ctx || smp_id() != boot_cpu_idx ||
+        !hv_native_aic_windows_active() || now - last < freq)
+        return;
+    last = now;
+
+    struct hv_native_aic_timer_diag *diag = &native_aic_timer_diag[smp_id()];
+    u64 vctl = mrs(CNTV_CTL_EL02), pctl = mrs(CNTP_CTL_EL02);
+    s64 vdelta = (s64)(mrs(CNTV_CVAL_EL02) - mrs(CNTVCT_EL0));
+    s64 pdelta = (s64)(mrs(CNTP_CVAL_EL02) - hv_host_counter());
+
+    printf("HV: T8132 win: pc=%#lx spsr=%#lx x18=%#lx vctl=%#lx vdue=%ld pctl=%#lx pdue=%ld "
+           "rearm p/v=%d/%d ready t/s/l=%d/%d/%d grp1=%d vfiq=%lu pfiq=%lu iar=%u eoi=%u act=%d\n",
+           ctx->elr, ctx->spsr, ctx->regs[18], vctl, vdelta, pctl, pdelta,
+           diag->last_rearm_counter[0] != 0, diag->last_rearm_counter[1] != 0,
+           PERCPU(carrier_timer_ready), PERCPU(carrier_stack_ready),
+           hv_native_aic_carrier_local_ready(), (int)hv_vgic3_get_igrpen1(),
+           PERCPU(timer_v_fiq_count), PERCPU(timer_p_fiq_count), PERCPU(carrier_iar_count),
+           PERCPU(carrier_eoi_count), PERCPU(carrier_irq_active));
+
+    /* The carrier's own trace (IAR/EOI values, ICC traffic, VI posts), every 10 s. */
+    static u32 seconds;
+    if ((++seconds % 10) == 0)
+        hv_native_aic_trace_dump();
+}
+#else
+void hv_report_t8132_windows_state(struct exc_info *ctx)
+{
+    UNUSED(ctx);
+}
+#endif

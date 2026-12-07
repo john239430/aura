@@ -1380,6 +1380,8 @@ bool hv_handle_psci_smc(struct exc_info *ctx)
     }
 
     int result = PSCI_STATUS_NOT_SUPPORTED;
+    /* Bring-up visibility: CPU bring-up and system exits are rare and decisive. */
+    static u32 affinity_logged;
     switch (function_id) {
         case PSCI_GET_VERSION_FUNCTION_ID:
             result = PSCI_VERSION;
@@ -1390,13 +1392,22 @@ bool hv_handle_psci_smc(struct exc_info *ctx)
         case PSCI_CPU_ON_ARM32_FUNCTION_ID:
         case PSCI_CPU_ON_ARM64_FUNCTION_ID:
             result = hv_psci_turn_on_cpu(a1, a2, a3);
+            printf("HV: PSCI CPU_ON target=%#lx entry=%#lx ctx=%#lx -> %d (from cpu %d pc %#lx)\n",
+                   a1, a2, a3, result, smp_id(), ctx->elr);
             break;
         case PSCI_AFFINITY_INFO_ARM32_FUNCTION_ID:
         case PSCI_AFFINITY_INFO_ARM64_FUNCTION_ID:
             result = hv_psci_affinity_info(a1, a2);
+            if (affinity_logged < 32) {
+                affinity_logged++;
+                printf("HV: PSCI AFFINITY_INFO target=%#lx level=%#lx -> %d\n", a1, a2, result);
+            }
             break;
         case PSCI_SYSTEM_POWEROFF_FUNCTION_ID:
         case PSCI_SYSTEM_RESET_FUNCTION_ID:
+            printf("HV: PSCI %s from cpu %d pc %#lx\n",
+                   function_id == PSCI_SYSTEM_RESET_FUNCTION_ID ? "SYSTEM_RESET" : "SYSTEM_OFF",
+                   smp_id(), ctx->elr);
             hv_windows_system_exit(function_id == PSCI_SYSTEM_RESET_FUNCTION_ID);
     }
     ctx->regs[0] = result;

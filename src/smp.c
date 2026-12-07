@@ -651,8 +651,11 @@ void smp_secondary_prep_el3(void)
 
 static u32 cpu_start_bit(int index, const struct cpu_info *cpu)
 {
-    /* T8142 has six E cores followed by four P cores, not four-core banks. */
-    if (chip_id == T8142)
+    /*
+     * T8132 and T8142 have six E cores followed by four P cores, not four-core
+     * banks; 4 * cluster + core would give E4/E5 the same bits as P0/P1.
+     */
+    if (chip_id == T8142 || chip_id == T8132)
         return BIT(index);
 
     /* T6050 has three six-core clusters; XNU's stop bits are 6 * cluster + core (MEAS). */

@@ -59,7 +59,7 @@ static bool hv_vgic_aic_armed = false;
 
 static void hv_vgic_arm_device_delivery(u32 irq_num)
 {
-    if (hv_vgic_aic_armed || irq_num < 32 || chip_id != T8142)
+    if (hv_vgic_aic_armed || irq_num < 32 || (chip_id != T8142 && chip_id != T8132))
         return;
 
     hv_vgic_aic_armed = true;
@@ -2161,8 +2161,13 @@ void hv_vgicv3_init(void)
             its_base = ITS_BASE_42_BIT;
             num_cpus = (u16)smp_cpu_count();
             break;
+        case T8132:
         case T8142:
-            /* Match the T8142 Mu platform PCDs used by the M5 firmware. */
+            /*
+             * Match the T8142 Mu platform PCDs used by the M5 firmware.
+             * T8132FamilyPkg publishes the same GICD/GICR bases (0xf00000000 /
+             * 0xf10000000) and the same asymmetric 6E+4P topology.
+             */
             dist_base = DIST_BASE_36_BIT;
             redist_base = REDIST_BASE_36_BIT;
             its_base = ITS_BASE_36_BIT;

@@ -1073,6 +1073,24 @@ class HV(Reloadable):
         if self.windows_abort_reason is None:
             self.windows_abort_reason = event
         self.log(f"Windows guest forwarded an exception to Python: {event}")
+        # Record where the guest was. A hung Windows guest leaves nothing else to go on: the
+        # interrupt context is the only view of its PC, PSTATE and stacks (J715, 2026-11-23).
+        try:
+            ctx = self.iface.readstruct(info, ExcInfo)
+            regs = " ".join(f"x{i}={v:#x}" for i, v in enumerate(ctx.regs[:31]))
+            self.log(f"Windows guest context: cpu={ctx.cpu_id} mpidr={ctx.mpidr:#x} "
+                     f"elr={ctx.elr:#x} elr_phys={ctx.elr_phys:#x} spsr={int(ctx.spsr.value):#x} "
+                     f"esr={int(ctx.esr.value):#x} far={ctx.far:#x} "
+                     f"sp_el0={ctx.sp[0]:#x} sp_el1={ctx.sp[1]:#x}")
+            self.log(f"Windows guest registers: {regs}")
+            event["context"] = {"elr": hex(ctx.elr), "elr_phys": hex(ctx.elr_phys),
+                                "spsr": hex(int(ctx.spsr.value)), "sp_el0": hex(ctx.sp[0]),
+                                "sp_el1": hex(ctx.sp[1]), "regs": [hex(v) for v in ctx.regs[:31]]}
+            if ctx.elr_phys:
+                words = struct.unpack("<16I", self.iface.readmem((ctx.elr_phys - 32) & ~3, 64))
+                self.log("Windows guest code at elr-32: " + " ".join(f"{w:08x}" for w in words))
+        except Exception as exc:  # diagnostics only; never block the abort
+            self.log(f"Windows guest context unavailable: {exc!r}")
         self.p.exit(EXC_RET.EXIT_GUEST)
 
     def attach_virtio(self, dev, base=None, irq=None, verbose=False):
@@ -1584,7 +1602,7 @@ class HV(Reloadable):
             self._windows_adt_blob()
             if caps & CONFIGURATION:
                 flags = (CONFIG_FRAMEBUFFER_SHADOW if self.windows_framebuffer == "bgra-shadow" else 0)
-                if self.windows_guest_compatibility == "t8142-experimental":
+                if self.windows_guest_compatibility in ("t8142-experimental", "t8132-experimental"):
                     flags |= CONFIG_T8142_EXPERIMENTAL
                 if self.windows_serial == "capture":
                     flags |= CONFIG_SERIAL_CAPTURE

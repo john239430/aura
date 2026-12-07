@@ -299,9 +299,13 @@ def plan_profile(filename):
     framebuffer = profile.get("framebuffer", "native")
     require(framebuffer in ("native", "bgra-shadow"), "unsupported framebuffer policy")
     compatibility = profile.get("guest_compatibility", "none")
-    require(compatibility in ("none", "t8142-experimental"), "unsupported guest compatibility policy")
-    require(compatibility == "none" or chip == 0x8142,
+    require(compatibility in ("none", "t8142-experimental", "t8132-experimental"),
+            "unsupported guest compatibility policy")
+    require(compatibility != "t8142-experimental" or chip == 0x8142,
             "t8142-experimental compatibility requires chip 0x8142")
+    # Same configuration bit: both SoCs lack the PMUv3 register bank (hv_exc.c).
+    require(compatibility != "t8132-experimental" or chip == 0x8132,
+            "t8132-experimental compatibility requires chip 0x8132")
     usb = profile.get("usb", "disabled")
     require(usb == "disabled", "USB handoff is not implemented; usb must be disabled")
     serial = profile.get("serial", "disabled")

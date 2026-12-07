@@ -161,7 +161,8 @@ int hv_windows_configure(u64 flags)
         ((flags & HV_WINDOWS_SERIAL_CAPTURE) || uartproxy_iodev < IODEV_USB0 ||
          uartproxy_iodev >= IODEV_USB0 + USB_IODEV_COUNT))
         return -1;
-    if ((flags & HV_WINDOWS_GUEST_COMPAT) && chip_id != T8142)
+    /* T8132 shares T8142's absent PMUv3 bank; see HV_ABSENT_PMU_CHIP in hv_exc.c. */
+    if ((flags & HV_WINDOWS_GUEST_COMPAT) && chip_id != T8142 && chip_id != T8132)
         return -1;
     if ((flags & (HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ)) && (chip_id != T8142 || board_id != 0x24))
         return -1;
@@ -400,7 +401,7 @@ int hv_init(void)
         printf("HV: trapping guest WFI (no CYC_OVRD on this CPU, HCR_EL2=0x%lx)\n", mrs(HCR_EL2));
     }
 
-    if (chip_id == T8142) {
+    if (chip_id == T8142 || chip_id == T8132) {
         /*
          * T8142 does not provide the older Apple PMC register bank used by
          * the imported architectural-PMU redirect.  Keep every architectural
@@ -413,8 +414,13 @@ int hv_init(void)
         mdcr |= MDCR_EL2_TPMCR | MDCR_EL2_TPM;
         msr(MDCR_EL2, mdcr);
         sysop("isb");
-        printf("HV: T8142: architectural PMUv3 trapped to synthetic EL2 backend (MDCR=0x%lx)\n",
-               mdcr);
+        /*
+         * T8132 keeps the Apple PMC bank, but PMCR_EL0 and the rest of the
+         * PMUv3 encodings still fault at EL2 (ID_AA64DFR0_EL1.PMUVer = 0xf);
+         * runs/t8132-probe-v2.json. Route them the same way.
+         */
+        printf("HV: 0x%x: architectural PMUv3 trapped to synthetic EL2 backend (MDCR=0x%lx)\n",
+               chip_id, mdcr);
     }
 
     // No guest vectors initially
@@ -452,7 +458,12 @@ int hv_init(void)
 
     hv_has_ecv = mrs(ID_AA64MMFR0_EL1) & (0xfULL << 60);
 
-    if (chip_id == T8142 && hv_has_ecv) {
+    /*
+     * T8132 has the same gap: ECV = 1, but an MRS/MSR of CNTPOFF_EL2 faults at
+     * EL2 (runs/t8132-probe-v2.json). Its EL1 CNTPCT is not frozen once
+     * CNTHCTL_EL2 grants access, so it keeps the older direct-counter path.
+     */
+    if ((chip_id == T8142 || chip_id == T8132) && hv_has_ecv) {
         /*
          * T8142 reports ECV in ID_AA64MMFR0_EL1, but CNTPOFF_EL2 is not
          * implemented.  Enabling the ECV aliases consequently leaves Mu's
@@ -460,7 +471,8 @@ int hv_init(void)
          * Use the architectural direct-counter path until the T8142 offset
          * mechanism is understood and can be enabled safely.
          */
-        printf("HV: T8142: ECV advertised without CNTPOFF_EL2; using direct-counter fallback\n");
+        printf("HV: 0x%x: ECV advertised without CNTPOFF_EL2; using direct-counter fallback\n",
+               chip_id);
         hv_has_ecv = false;
     }
 
@@ -496,6 +508,20 @@ int hv_init(void)
              */
             msr(CNTHCTL_EL2, 0);
             printf("HV: T8142: trapping EL1 CNTP timer and counter accesses for reflection\n");
+        } else if (chip_id == T8132) {
+            /*
+             * T8132 needs the same timer trap for the same reason: with EL1PTEN
+             * set, Mu's TimerDxe arms CNTP_CTL_EL0 directly, the final unmasked
+             * ENABLE write never reaches hv_timer_reflect_guest_rearm(), and the
+             * native-AIC carrier waits for Mu's timer forever (J715 run
+             * 2026-11-22: "Mu AIC2 configured; waiting for timer handler on CPU 6",
+             * then no further guest progress). Unlike T8142, its EL1 CNTPCT is
+             * live (runs/t8132-probe-el1.json), so the counter stays untrapped:
+             * Windows reads it constantly, and no CNTPCT_EL0 trap case serves
+             * this chip.
+             */
+            msr(CNTHCTL_EL2, CNTHCTL_EL1PCTEN);
+            printf("HV: T8132: trapping EL1 CNTP timer accesses for reflection; counter direct\n");
         } else {
             msr(CNTHCTL_EL2, CNTHCTL_EL1PTEN | CNTHCTL_EL1PCTEN);
         }
@@ -1926,6 +1952,7 @@ void hv_tick(struct exc_info *ctx)
     hv_report_t8142_process(ctx);
     hv_report_t8142_gic_activity();
     hv_report_t8142_el2_acct();
+    hv_report_t8132_windows_state(ctx);
     /* Bounded, non-allocating mailbox fallback for a guest that never idles.
      * The primary servicer runs in the unlocked WFI path. */
     hv_windows_mtp_poll();

@@ -201,6 +201,7 @@ void hv_report_t8142_gic_activity(void);
 void hv_el2_enter(u64 cause);
 void hv_el2_exit(void);
 void hv_report_t8142_el2_acct(void);
+void hv_report_t8132_windows_state(struct exc_info *ctx);
 void hv_check_t8142_bugcheck(void);
 void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx);
 
