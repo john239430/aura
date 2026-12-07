@@ -169,6 +169,16 @@ bool hv_windows_t8132_laptop(void)
     return chip_id == T8132 && (board_id == 0x2e || board_id == 0x2c || board_id == 0x22);
 }
 
+/*
+ * The M4 desktops: iMac J623 (0x24) and J624 (0x26), Mac mini J773g (0x2a). The same device-tree addresses as
+ * the J715 for everything but what they lack (no MTP keyboard and trackpad, battery or lid; the same check,
+ * 2026-12-07). Untested. Input comes from a USB keyboard on the passed-through Type-C port (usb-drd1, hpm1).
+ */
+bool hv_windows_t8132_desktop(void)
+{
+    return chip_id == T8132 && (board_id == 0x24 || board_id == 0x26 || board_id == 0x2a);
+}
+
 int hv_windows_configure(u64 flags)
 {
     if (hv_windows_initialized ||

@@ -733,10 +733,16 @@ int windows_native_launch(const struct native_launch_cfg *cfg)
         say("bad configuration\n");
         return -1;
     }
-    if (!hv_windows_t8132_laptop()) {
-        say("this Mac (chip %#x, board %#x) is not an M4 MacBook Air 13/15 or Pro 14 (J713, J715, J604)\n",
-            chip_id, board_id);
+    if (!hv_windows_t8132_laptop() && !hv_windows_t8132_desktop()) {
+        say("this Mac (chip %#x, board %#x) is not an M4 MacBook Air, MacBook Pro 14, iMac or Mac mini\n", chip_id,
+            board_id);
         return -1;
+    }
+    /* A desktop has no MTP keyboard and trackpad: no handoff; Windows takes a USB keyboard on the Type-C port. */
+    u64 hv_config = cfg->hv_config;
+    if (hv_windows_t8132_desktop() && (hv_config & NL_CONFIG_MTP)) {
+        hv_config &= ~(u64)NL_CONFIG_MTP;
+        say("no built-in keyboard and trackpad: plug a USB keyboard into the passed-through Type-C port\n");
     }
     bool keep_proxy = cfg->flags & NL_KEEP_PROXY, dry = cfg->flags & NL_DRY_RUN;
 
@@ -816,8 +822,8 @@ int windows_native_launch(const struct native_launch_cfg *cfg)
     /* 3. HV.init (Windows): configuration, iodevs, hv_init */
     if (cfg->flags & NL_WLAN)
         hv_wlan_set_enabled(true);
-    if (hv_windows_configure(cfg->hv_config)) {
-        say("Windows hypervisor configuration %#lx rejected\n", (unsigned long)cfg->hv_config);
+    if (hv_windows_configure(hv_config)) {
+        say("Windows hypervisor configuration %#lx rejected\n", (unsigned long)hv_config);
         return -1;
     }
     for (int i = IODEV_USB0; i < IODEV_MAX; i++)
@@ -827,7 +833,7 @@ int windows_native_launch(const struct native_launch_cfg *cfg)
         say("hv_init failed\n");
         return -1;
     }
-    bool mtp_ready = cfg->hv_config & NL_CONFIG_MTP;
+    bool mtp_ready = hv_config & NL_CONFIG_MTP;
 
     /* 4. the guest's ADT (HV.setup_adt, _disable_windows_usb, load_raw) */
     int uart = adt_path_offset(adt, "/arm-io/uart0");

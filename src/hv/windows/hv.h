@@ -19,6 +19,8 @@ void hv_windows_abort_guest(void);
 int hv_windows_configure(u64 flags);
 /* An M4 (T8132) MacBook this path supports: J715 (board 0x2e), J713 (0x2c) or J604 (0x22). */
 bool hv_windows_t8132_laptop(void);
+/* An M4 (T8132) desktop: iMac J623 (0x24) or J624 (0x26), Mac mini J773g (0x2a). No MTP, battery or lid. */
+bool hv_windows_t8132_desktop(void);
 int hv_windows_configure_ecpu(u64 state, u64 khz);
 bool hv_windows_guest_compat_enabled(void);
 bool hv_windows_serial_capture_enabled(void);

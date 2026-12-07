@@ -126,6 +126,17 @@ static void batt_read(void)
 {
     s64 v, cur = 0;
     bool have_cur = false;
+    /* A Mac without a battery (iMac, Mac mini) has no B0FC/B0RM: no battery, always on AC. */
+    if (!key_int(KEY('B', '0', 'F', 'C'), &v) && !key_int(KEY('B', '0', 'R', 'M'), &v)) {
+        if (page[F_PRESENT] || !page[F_AC]) {
+            page[F_PRESENT] = 0;
+            page[F_AC] = 1;
+            page[F_STATE] = 0;
+            page[F_SEQ]++;
+            batt_notify();
+        }
+        return;
+    }
     page[F_PRESENT] = 1;
     if (key_int(KEY('B', '0', 'R', 'M'), &v) && v >= 0)
         page[F_REMAIN] = v;
