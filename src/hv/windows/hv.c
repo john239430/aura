@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv.h"
+#include "wdt.h"
 #include "adt.h"
 #include "aic.h"
 #include "assert.h"
@@ -9,6 +10,12 @@
 #include "display.h"
 #include "fb_capture.h"
 #include "gxf.h"
+#include "hv_hostsvc.h"
+#include "hv_xhci.h"
+#include "hv_vnvme.h"
+#include "hv_wlan.h"
+#include "hv_cppc.h"
+#include "hv_battery.h"
 #include "malloc.h"
 #include "memory.h"
 #include "mtp_handoff.h"
@@ -150,6 +157,18 @@ static u32 hv_windows_ecpu_state;
 static u32 hv_windows_ecpu_khz;
 static bool hv_windows_ecpu_attempted;
 
+/*
+ * The M4 MacBooks whose device trees match the J715's on everything this path touches: the MTP keyboard and
+ * trackpad (mtp, dart-mtp, dockchannel-mtp and its line 1093), ANS, usb-drd1 + atc-phy1 + hpm1 (the left-rear
+ * port), apcie port 0 (Wi-Fi/BT, MSI base 1506), pmu-main, the SMC, the GPU and its AIC lines, and no device
+ * line in 980..989. J715 (Mac16,13) is measured live; J713 (Mac16,12) and J604 (Mac16,1) were compared from
+ * Apple's macOS 15.6.1 restore-image device trees (tools/ipsw/winpath_diff.py, 2026-12-07) and are untested.
+ */
+bool hv_windows_t8132_laptop(void)
+{
+    return chip_id == T8132 && (board_id == 0x2e || board_id == 0x2c || board_id == 0x22);
+}
+
 int hv_windows_configure(u64 flags)
 {
     if (hv_windows_initialized ||
@@ -164,7 +183,10 @@ int hv_windows_configure(u64 flags)
     /* T8132 shares T8142's absent PMUv3 bank; see HV_ABSENT_PMU_CHIP in hv_exc.c. */
     if ((flags & HV_WINDOWS_GUEST_COMPAT) && chip_id != T8142 && chip_id != T8132)
         return -1;
-    if ((flags & (HV_WINDOWS_MTP | HV_WINDOWS_CPUFREQ)) && (chip_id != T8142 || board_id != 0x24))
+    if ((flags & HV_WINDOWS_CPUFREQ) && (chip_id != T8142 || board_id != 0x24))
+        return -1;
+    /* MTP handoff is ported to J813 (T8142/0x24) and the M4 MacBooks (hv_windows_t8132_laptop). */
+    if ((flags & HV_WINDOWS_MTP) && !((chip_id == T8142 && board_id == 0x24) || hv_windows_t8132_laptop()))
         return -1;
     if ((flags & HV_WINDOWS_SERIAL_CAPTURE) && !hv_windows_serial_available())
         return -1;
@@ -181,6 +203,14 @@ int hv_windows_configure_ecpu(u64 state, u64 khz)
     hv_windows_ecpu_state = state;
     hv_windows_ecpu_khz = khz;
     return 0;
+}
+
+/* HACR_EL2 is aura's to set: everywhere Apple's sysregs are unlocked, and on the M4 (T8132), whose
+ * HACR_EL2 takes writes at EL2 though CYC_OVRD is locked (sptm_virt.c writes it too). Every core
+ * must carry the same value, or a PMUv3 read on one without bit 56 is an EL1 UNDEF. */
+static bool hv_hacr_writable(void)
+{
+    return cpu_features->apple_sysregs_unlocked || chip_id == T8132;
 }
 
 bool hv_windows_guest_compat_enabled(void)
@@ -278,7 +308,12 @@ int hv_init(void)
     hv_windows_initialized = true;
     /* Peripheral handoffs are selected explicitly by the Windows profile. */
 
-    pcie_shutdown();
+    /* The Wi-Fi/BT bring-up (hv_wlan.c) needs the PCIe controller; on T8132 it cannot be initialized
+     * again once ANS runs (nvme.c), so it stays as nvme_init() left it. */
+    if (hv_wlan_is_enabled())
+        printf("pcie: kept up for the Wi-Fi/BT bring-up\n");
+    else
+        pcie_shutdown();
 #if defined(ENABLE_NATIVE_AIC_PASSTHROUGH) && defined(ENABLE_J414S_WINDOWS_USB_HOST_HANDOFF)
     /*
      * The internal PHY host signal does not control connector VBUS.  Put each
@@ -426,11 +461,19 @@ int hv_init(void)
     // No guest vectors initially
     msr(VBAR_EL12, 0);
 
-    // set up a HACR bit (56)
+    // set up a HACR bit (56): Apple's IMPDEF trap of the architectural PMUv3 registers (ESR EC
+    // 0x3f, the sysreg ISS in AFSR1_EL2), which hv_handle_msr's PMU backend serves. The M4
+    // (T8132) leaves HACR_EL2 writable at EL2 even though CYC_OVRD is locked there (sptm_virt.c
+    // writes it too), so try it on T8132 and keep it only if the bit reads back. With it a guest
+    // needs no vector redirect or PMU-site rewrite (guest_compatibility "none"): Windows' code
+    // stays as Microsoft shipped it.
     printf("DEBUG: setting up HACR\n");
-    if (cpu_features->apple_sysregs_unlocked) {
+    if (hv_hacr_writable()) {
         uint64_t hacr_val = mrs(HACR_EL2);
         msr(HACR_EL2, hacr_val | BIT(56));
+        sysop("isb");
+        printf("HV: 0x%x: HACR_EL2 0x%lx -> 0x%lx: PMUv3 accesses %s\n", chip_id, hacr_val,
+               mrs(HACR_EL2), (mrs(HACR_EL2) & BIT(56)) ? "trap to EL2 (EC 0x3f)" : "NOT trapped");
     }
 
     //
@@ -593,6 +636,7 @@ static const u32 *hv_fb_source;
 static bool hv_fb_source_cached;
 static u32 *hv_fb_scanout;
 static u32 hv_fb_stride_px;
+static u32 hv_fb_width;
 static u32 hv_fb_height;
 static u64 hv_fb_cursor; /* lines converted since start; the line is cursor % height */
 static u32 hv_fb_lines;
@@ -896,6 +940,7 @@ static bool hv_fb_init(struct boot_args *gba)
 
     hv_fb_scanout = (u32 *)gba->video.base;
     hv_fb_stride_px = gba->video.stride / 4;
+    hv_fb_width = gba->video.width;
     hv_fb_height = gba->video.height;
     hv_fb_source = hv_fb_cached_alias(hv_fb_shadow);
     hv_fb_source_cached = hv_fb_source != NULL;
@@ -979,6 +1024,32 @@ void hv_fb_convert_slice(u32 lines)
 }
 
 /*
+ * Host-service channel (hv_hostsvc.c): where the guest's BGRA shadow lives, and a way to make the
+ * guest's latest drawing visible to plain loads. The host reads the shadow through the proxy, i.e.
+ * through EL2's non-cacheable mapping of it, so lines the guest still holds dirty in its caches
+ * would be stale: clean+invalidate them to the PoC through the write-back alias first, exactly as
+ * hv_fb_convert_slice() does for the converter.
+ */
+bool hv_fb_describe(u64 *base, u32 *width, u32 *height, u32 *stride_bytes)
+{
+    if (!hv_fb_shadow || !hv_fb_width || !hv_fb_height)
+        return false;
+    *base = (u64)hv_fb_shadow;
+    *width = hv_fb_width;
+    *height = hv_fb_height;
+    *stride_bytes = hv_fb_stride_px * (u32)sizeof(u32);
+    return true;
+}
+
+void hv_fb_flush_shadow(void)
+{
+    if (!hv_fb_shadow || !hv_fb_source_cached)
+        return;
+    dc_civac_range((void *)hv_fb_source, (size_t)hv_fb_stride_px * hv_fb_height * sizeof(u32));
+    sysop("dsb sy");
+}
+
+/*
  * Pace the idle conversion at HV_FB_IDLE_FPS full passes a second. Pass N may start once
  * hv_fb_epoch + N periods has come; a schedule more than a period late is moved to now, so a busy
  * stretch is never made up by a burst of back-to-back passes. Cheap reads made a slice short
@@ -1036,7 +1107,7 @@ void hv_fb_report(void)
     u64 now = get_ticks();
     if (now < hv_fb_report_next)
         return;
-    hv_fb_report_next = now + mrs(CNTFRQ_EL0);
+    hv_fb_report_next = now + mrs(CNTFRQ_EL0) * 8;
 
     u32 lines = __atomic_exchange_n(&hv_fb_lines, 0, __ATOMIC_RELAXED);
     printf("HV: fb: %u lines/s = %u.%02u fps\n", lines, lines / hv_fb_height,
@@ -1178,7 +1249,7 @@ int hv_start(void *entry, u64 regs[4])
     // policy in hv_init_secondary() rather than inheriting a stale Mu-era FIQ state.
     //
     hv_secondary_info.hcr = mrs(HCR_EL2);
-    if (cpu_features->apple_sysregs_unlocked)
+    if (hv_hacr_writable())
         hv_secondary_info.hacr = mrs(HACR_EL2);
     hv_secondary_info.vtcr = mrs(VTCR_EL2);
     hv_secondary_info.vttbr = mrs(VTTBR_EL2);
@@ -1311,7 +1382,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
     // this note.
     //
     msr(HCR_EL2, info->hcr);
-    if (cpu_features->apple_sysregs_unlocked)
+    if (hv_hacr_writable())
         msr(HACR_EL2, info->hacr);
     msr(VTCR_EL2, info->vtcr);
     msr(VTTBR_EL2, info->vttbr);
@@ -1897,8 +1968,12 @@ static void hv_tick_host_io(struct exc_info *ctx)
     if (iodev_can_read(uartproxy_iodev)) {
         printf("HV: User interrupt\n");
         iodev_console_flush();
-        if (hv_pinned_cpu == -1 || hv_pinned_cpu == smp_id())
-            hv_exc_proxy(ctx, START_HV, HV_USER_INTERRUPT, NULL);
+        if (hv_pinned_cpu == -1 || hv_pinned_cpu == smp_id()) {
+            /* The host decides what this wake-up means (hv_hostsvc.h): a control request, or Ctrl-C. */
+            struct hostsvc_shared *shared = hv_hostsvc_before_interrupt();
+            hv_exc_proxy(ctx, START_HV, HV_USER_INTERRUPT, shared);
+            hv_hostsvc_after_interrupt();
+        }
     }
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /* Preserve the existing Mu/Windows readiness condition on every I/O service. */
@@ -1953,10 +2028,15 @@ void hv_tick(struct exc_info *ctx)
     hv_report_t8142_gic_activity();
     hv_report_t8142_el2_acct();
     hv_report_t8132_windows_state(ctx);
+    hv_report_t8132_usb_port2();
+    hv_vnvme_tick();
+    hv_cppc_governor();
+    hv_battery_tick();
     /* Bounded, non-allocating mailbox fallback for a guest that never idles.
      * The primary servicer runs in the unlocked WFI path. */
     hv_windows_mtp_poll();
     hv_windows_mtp_report();
+    hv_xhci_tick(ctx);
     hv_check_t8142_bugcheck();
     hv_dump_t8142_bugcheck_stack(ctx);
     hv_recover_t8142_sysreg_undef(ctx);

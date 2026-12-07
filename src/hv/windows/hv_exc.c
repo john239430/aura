@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv.h"
+#include "hv_cppc.h"
 #include "adt.h"
 #include "aic.h"
 #include "aic_regs.h"
@@ -10,8 +11,10 @@
 #include "hv_aic_alias.h"
 #include "hv_el2_acct.h"
 #include "hv_vgic.h"
+#include "hv_xhci.h"
 #include "mtp_handoff.h"
 #include "smp.h"
+#include "spmi.h"
 #include "string.h"
 #include "uart.h"
 #include "uartproxy.h"
@@ -621,6 +624,12 @@ static void hv_timer_diag_note_ipi_bypass(void)
 
 static bool hv_carrier_irq_pending(void);
 static void hv_native_aic_doorbell_sync(void);
+/* Used by hv_windows_raise_device_irq(), which is defined above their
+ * definitions in the standalone emulated-GICv3 CPU-interface block. */
+static bool hv_gic_cpuif_active(void);
+static void hv_gic_cpuif_set_pending(u32 intid);
+/* Set while a core waits in EL2 for its guest's WFI: it can take an interrupt at once (raise_device_irq_any). */
+static volatile u8 hv_wfi_idle[MAX_CPUS];
 
 static void hv_native_aic_exception_entry(void)
 {
@@ -1391,6 +1400,8 @@ static u32 hv_carrier_do_iar1(void)
 
     PERCPU(carrier_irq_active) = true;
     PERCPU(carrier_active_intid) = selected.vintid;
+    if (selected.vintid >= 32)
+        printf("HV carrier: delivered INTID %u to Windows via IAR1\n", selected.vintid);
     return selected.vintid;
 #else
     return 0x3ff;
@@ -1451,6 +1462,80 @@ static void hv_carrier_migrate_sgis_to_native(void)
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_MIGRATE, migrated,
                                    PERCPU(ipi_pending));
     }
+#endif
+}
+
+/*
+ * Deliver a purely-emulated device interrupt (the all-aura xHCI in hv_xhci.c)
+ * to the Windows startup carrier.  Unlike a real AIC device line there is no
+ * physical interrupt to route, so aic_set_sw() reaches no CPU; instead push the
+ * guest INTID onto the carrier's per-CPU device queue and kick that CPU, so
+ * hv_carrier_irq_pending() arms HCR.VI and hv_carrier_do_iar1() hands the INTID
+ * back when Windows acknowledges via ICC_IAR1_EL1.  Mirrors the Fast-IPI
+ * carrier path (hv_guest_ipi_queue_pre_config_carrier).  Called from EL2.
+ */
+void hv_windows_raise_device_irq(u32 vintid)
+{
+#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
+    if (!hv_native_aic_windows_active()) {
+        printf("HV: xhci irq %u skipped (windows not active)\n", vintid);
+        return;
+    }
+    /* Deliver on the CURRENT CPU: it is actively running the guest's xHCI
+     * driver, so whichever interrupt model owns this core is the one that will
+     * acknowledge. */
+    int cpu = smp_id();
+
+    /*
+     * Once the guest has enabled its emulated GICv3 CPU interface (Group 1),
+     * the standalone gic_cpuif model -- NOT the startup carrier -- owns
+     * ICC_IAR1_EL1 and ICC_EOIR1_EL1 (see the gic_cpuif_brought_up gate in
+     * hv_handle_native_aic_carrier_cpuif()).  A purely-emulated device SPI must
+     * therefore be made pending in THAT model, so the owner of acknowledgement
+     * also holds the pending bit.  Routing it through the carrier irq_queue
+     * instead armed HCR.VI from the carrier while the guest's IAR read was
+     * answered by the standalone model -- which had nothing pending -- so it
+     * returned the spurious INTID and HCR.VI was re-armed on every exit: a
+     * virtual-IRQ storm that hung Windows.  (The carrier gate also read
+     * ICH_VMCR_EL2.VPMR, which nothing in this port ever writes, so it was a
+     * phantom 0 that masked everything regardless of the guest's real PMR.)
+     *
+     * hv_gic_cpuif_set_pending() -> hv_gic_cpuif_select() honours the guest's
+     * real ICC_PMR_EL1 (s->pmr) and running priority, so the SPI is delivered
+     * exactly when Windows' IRQL permits and held pending (re-evaluated on
+     * every EL2 exit via hv_update_fiq -> hv_gic_cpuif_sync_vi) when it does
+     * not.  No HCR.VI bypass, no PMR override.
+     */
+    if (hv_gic_cpuif_active()) {
+        hv_gic_cpuif_set_pending(vintid);
+        static bool xhci_pend_logged[MAX_CPUS];
+        if (cpu < MAX_CPUS && !xhci_pend_logged[cpu]) {
+            xhci_pend_logged[cpu] = true;
+            printf("HV: xhci irq %u cpu%d -> gic_cpuif pending prio=%u (IRQL-gated "
+                   "delivery via standalone model)\n",
+                   vintid, cpu, hv_vgic3_get_priority(vintid));
+        }
+        return;
+    }
+
+    /*
+     * Pre-Group1 fallback: the guest has not yet enabled its CPU interface, so
+     * the startup carrier still owns delivery.  Queue on this core and let
+     * hv_carrier_irq_pending() arm HCR.VI on the trap-return path.
+     */
+    virq_t pending = {
+        .vintid = vintid,
+        .priority = hv_vgic3_get_priority(vintid),
+        .active = false,
+        .pending = true,
+        .hw_status = false,
+        .hw_irq = 0,
+    };
+    bool pushed = virq_queue_push(&PERCPU_N(cpu, irq_queue), &pending);
+    printf("HV: xhci irq %u cpu%d push=%d (carrier fallback, pre-grp1) prio=%u\n", vintid, cpu,
+           pushed, hv_vgic3_get_priority(vintid));
+#else
+    (void)vintid;
 #endif
 }
 
@@ -2155,8 +2240,8 @@ static bool hv_handle_software_pmu(u64 reg, bool is_read, u64 rt, u64 regs[32])
 
     switch (reg) {
         case SYSREG_ISS(SYS_PMCCNTR_EL0):
-            if (is_read)
-                regs[rt] = hv_host_counter();
+            if (is_read) /* the cluster's real clock (hv_cppc.c), so Windows measures the CPUs' true speed */
+                regs[rt] = chip_id == T8132 ? hv_cppc_cycles() : hv_host_counter();
             break;
 
         case SYSREG_ISS(SYS_PMCR_EL0):
@@ -2544,6 +2629,45 @@ static void hv_gic_cpuif_send_sgi(u64 val)
         else
             smp_send_ipi(cpu);
     }
+}
+
+/*
+ * An emulated device's SPI delivered the way a GIC in 1-of-N routing does: to ONE core that can take it now --
+ * one idling in EL2 for its guest's WFI (round robin), else this one -- marked pending on that core's software CPU
+ * interface and kicked like an SGI. hv_windows_raise_device_irq() pends on the calling core, which for the NVMe
+ * controller is the one that just submitted I/O, often with interrupts masked (session 101: 100 ms waits).
+ */
+void hv_windows_raise_device_irq_any(u32 vintid)
+{
+#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
+    if (!hv_native_aic_windows_active() || !hv_gic_cpuif_active() || vintid >= HV_GIC_MAX_INTID) {
+        hv_windows_raise_device_irq(vintid);
+        return;
+    }
+    static u32 rr;
+    int self = smp_id(), target = -1;
+    for (u32 n = 0; n < MAX_CPUS && target < 0; n++) {
+        int cpu = (int)((rr + n) % MAX_CPUS);
+        if (cpu != self && hv_wfi_idle[cpu] && gic_cpuif[cpu].valid &&
+            (cpu == boot_cpu_idx || smp_is_alive(cpu)))
+            target = cpu;
+    }
+    rr++;
+    if (target < 0)
+        target = self;
+    struct hv_gic_cpuif *t = &gic_cpuif[target];
+    if (!t->valid) {
+        hv_windows_raise_device_irq(vintid);
+        return;
+    }
+    hv_gic_bitmap_set(t->pending, vintid);
+    if (target == self)
+        hv_gic_cpuif_sync_vi();
+    else
+        smp_send_ipi(target);
+#else
+    hv_windows_raise_device_irq(vintid);
+#endif
 }
 
 /*
@@ -2998,7 +3122,7 @@ bool hv_handle_t8142_sysreg_assist(u32 instruction, u64 input, u64 *output)
      * generic zeroed register array, including non-destination registers. */
     if (HV_ABSENT_PMU_CHIP() && !cpu_features->apple_sysregs_unlocked &&
         (instruction & 0xffffffe0U) == 0xd53b9d00U) { /* MRS Xt, PMCCNTR_EL0 */
-        u64 value = hv_host_counter();
+        u64 value = chip_id == T8132 ? hv_cppc_cycles() : hv_host_counter(); /* the real clock (hv_cppc.c) */
         if (output)
             *output = value;
         return true;
@@ -5962,6 +6086,9 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
 }
 
 static bool hv_handle_smc(struct exc_info *ctx) {
+    /* The UEFI loader's disk calls do host RPCs, which need the HV lock: not served on this unlocked path. */
+    if (hv_pvblk_owns(ctx->regs[0]))
+        return false;
     if (ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && chip_id == T8142) {
         u64 output = 0;
         bool handled = hv_handle_t8142_sysreg_assist((u32)ctx->regs[1], ctx->regs[2],
@@ -6317,7 +6444,12 @@ static bool hv_handle_wfx(struct exc_info *ctx)
          * the change detection actually happens, because an idle guest exits
          * here constantly and a busy one does not need watching as closely. */
         hv_arm_wfi_wake();
+        u64 idle_from = mrs(CNTPCT_EL0);
+        hv_wfi_idle[smp_id()] = 1;
         cpu_wfi_stateless();
+        hv_wfi_idle[smp_id()] = 0;
+        if (chip_id == T8132)
+            hv_cppc_idle_account(idle_from); /* the P-state governor's load measure (hv_cppc.c) */
     }
 
     /*
@@ -6484,7 +6616,8 @@ void hv_exc_sync(struct exc_info *ctx)
     switch (ec) {
         case ESR_EC_HVC:
             handled = FIELD_GET(ESR_ISS, ctx->esr) == 0 &&
-                      (hv_windows_n1_census_hvc(ctx->regs) || hv_windows_n1_relink_hvc(ctx->regs));
+                      (hv_windows_n1_census_hvc(ctx->regs) || hv_windows_n1_relink_hvc(ctx->regs) ||
+                       hv_pvblk_hvc(ctx));
             break;
         case ESR_EC_DABORT_LOWER:
             hv_wdt_breadcrumb('D');
@@ -6739,7 +6872,15 @@ void hv_exc_irq(struct exc_info *ctx)
      * auto-masked the physical source -- the guest's EOIR trap is what unmasks
      * it again.
      */
-    if (chip_id == T8142) {
+    /*
+     * T8132 (J715) runs the same emulated CPU interface once the guest has
+     * enabled Group 1 (HV_EMULATED_GIC_CPUIF_CHIP), so a real device line --
+     * the left-rear Type-C port's xHCI, AIC 1341 published as 989 -- has to be
+     * made pending in that model too; an LR would never be read. Before the
+     * guest's Group 1 enable the startup carrier below still owns delivery, as
+     * in hv_windows_raise_device_irq().
+     */
+    if (chip_id == T8142 || (chip_id == T8132 && hv_gic_cpuif_active())) {
         /*
          * One line per core the first time a real device interrupt makes it to
          * EL2.  Without it, "the AIC never presented it" and "EL2 never took
@@ -6749,9 +6890,9 @@ void hv_exc_irq(struct exc_info *ctx)
          */
         if (!gic_cpuif_aic_logged[smp_id()]) {
             gic_cpuif_aic_logged[smp_id()] = true;
-            printf("HV: T8142: AIC line %u -> INTID %u at EL2 on CPU %d "
+            printf("HV: 0x%x: AIC line %u -> INTID %u at EL2 on CPU %d "
                    "(hcr 0x%lx)\n",
-                   irq, guest_irq, (int)smp_id(), mrs(HCR_EL2));
+                   (unsigned)chip_id, irq, guest_irq, (int)smp_id(), mrs(HCR_EL2));
         }
         hv_gic_cpuif_set_pending(guest_irq);
         return;
@@ -7021,7 +7162,7 @@ void hv_report_t8132_windows_state(struct exc_info *ctx)
     u64 now = hv_host_counter();
 
     if (chip_id != T8132 || !freq || !ctx || smp_id() != boot_cpu_idx ||
-        !hv_native_aic_windows_active() || now - last < freq)
+        !hv_native_aic_windows_active() || now - last < freq * 8)
         return;
     last = now;
 
@@ -7050,3 +7191,245 @@ void hv_report_t8132_windows_state(struct exc_info *ctx)
     UNUSED(ctx);
 }
 #endif
+
+/*
+ * J715's left-rear Type-C port (usb-drd1: DWC3 xHCI at 0x40a280000), which the proxyclient's
+ * "j715-port2-host" USB policy hands to Windows and Mu publishes as \_SB.XHC1 on GSIV 989.
+ * Once the guest has enabled that line -- so Mu powered the controller and Windows' xHCI driver
+ * owns it -- report every change of the root ports' PORTSC (port 1 = USB2, port 2 = USB3), the
+ * controller's USBCMD/USBSTS and the USB2 PHY's control/signal registers: connect, enable,
+ * reset, link state and speed exactly as Windows' driver sees them, live in the console.
+ *
+ * Read-only. PORTSC's change bits are write-1-to-clear and nothing here writes, so the guest's
+ * driver cannot be disturbed. Rate-limited to the boot CPU, every 50 ms, at most 400 lines.
+ */
+#define J715_PORT2_XHCI   0x40a280000ULL
+#define J715_PORT2_USB2PHY 0x40aa90000ULL
+#define J715_PORT2_GSIV   989
+
+/*
+ * eUSB2 PHY <-> repeater resync for the same port. On Apple's eUSB2 parts the Type-C controller
+ * resets the external eUSB2 repeater on every CC disconnect/reconnect while the host controller
+ * keeps running, so the SoC's USB2 PHY falls out of step with it: a device is seen at full speed,
+ * then drops off during the high-speed port reset and is never seen again, with the PHY's
+ * host-disconnect latch (USB2PHY_SIG bit 24) set. Measured on J715, session 85: PORTSC1 0x206e1
+ * -> PR -> 0x2a0 within 50 ms, SIG 0x00d0700f -> 0x01c0700f. The cure is to power-cycle the PHY
+ * back into host mode (aurora-silicon/linux#3617 does this on T8152 Type-C reconnects). Mu's
+ * power-on order (AppleUsbTypeCBringupDxe AtcPhyPowerOnUsb2AfterDwc3Release) for the on half.
+ */
+#define J715_SIG_HOSTDISC   BIT(24)
+#define J715_RESYNC_OFF_US  2000
+
+static void j715_port2_phy_resync(const char *why)
+{
+    u64 phy = J715_PORT2_USB2PHY;
+
+    write32(phy + 0x00, 4);                                /* USBCTL: ISOLATION */
+    set32(phy + 0x04, BIT(3));                             /* SIDDQ */
+    set32(phy + 0x04, BIT(0) | BIT(1));                    /* RESET, PORT_RESET */
+    clear32(phy + 0x04, BIT(2));                           /* APB_RESET_N */
+    set32(phy + 0x1c, BIT(29) | BIT(30));                  /* clock gates off */
+    mask32(phy + 0x08, 0x700f, 7 << 12);                   /* host role, forces off */
+    udelay(J715_RESYNC_OFF_US);
+    set32(phy + 0x08, 0xf);                                /* VBUS forces */
+    udelay(10);
+    clear32(phy + 0x04, BIT(3));
+    udelay(10);
+    clear32(phy + 0x04, BIT(0));
+    udelay(10);
+    clear32(phy + 0x04, BIT(1));
+    udelay(10);
+    set32(phy + 0x04, BIT(2));
+    udelay(10);
+    clear32(phy + 0x1c, BIT(29) | BIT(30));
+    write32(phy + 0x00, 2);                                /* USBCTL: RUN */
+    printf("HV: J715 port2 USB2 PHY resync (%s): ctl %08x sig %08x\n", why, read32(phy + 0x04),
+           read32(phy + 0x08));
+}
+
+/*
+ * hpm1, the port's Type-C controller (TPS6598x register interface over SPMI nub-spmi-a0, slave
+ * 0x0a): register select, then data at 0x20. After a reset its SPMI interface sleeps and ignores
+ * the select until woken, as tps6598x_init_spmi() does at init. All bounded for this tick.
+ */
+#define J715_HPM1 0x0a
+
+static spmi_dev_t *j715_hpm1_bus(void)
+{
+    static spmi_dev_t *spmi;
+    static bool failed;
+
+    if (!spmi && !failed && !(spmi = spmi_init("/arm-io/nub-spmi-a0"))) {
+        failed = true;
+        printf("HV: J715 port2: no SPMI bus for hpm1; replug detection off\n");
+    }
+    return spmi;
+}
+
+static int j715_hpm1_select(spmi_dev_t *spmi, u8 reg)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        u8 val = 0;
+        if (spmi_reg0_write(spmi, J715_HPM1, reg) < 0)
+            return -1;
+        for (int i = 0; i < 30; i++) {
+            if (spmi_ext_read(spmi, J715_HPM1, 0x00, &val, 1) < 0)
+                return -1;
+            if (val == reg)
+                return 0;
+            if (val != (reg | 0x80))
+                break;
+            udelay(100);
+        }
+        spmi_send_wakeup(spmi, J715_HPM1);
+        udelay(5000);
+    }
+    return -1;
+}
+
+static int j715_hpm1_read(u8 reg, u8 *buf, size_t len)
+{
+    spmi_dev_t *spmi = j715_hpm1_bus();
+    if (!spmi || j715_hpm1_select(spmi, reg) < 0 || spmi_ext_read(spmi, J715_HPM1, 0x20, buf, len) < 0)
+        return -1;
+    return 0;
+}
+
+static int j715_hpm1_write(u8 reg, const u8 *buf, size_t len)
+{
+    spmi_dev_t *spmi = j715_hpm1_bus();
+    if (!spmi || j715_hpm1_select(spmi, reg) < 0 || spmi_ext_write(spmi, J715_HPM1, 0x20, buf, len) < 0)
+        return -1;
+    return 0;
+}
+
+/* STATUS bit 0: plug present. -1 when the controller cannot say right now. */
+static int j715_port2_plug_present(void)
+{
+    u8 st = 0;
+    return j715_hpm1_read(0x1a, &st, 1) < 0 ? -1 : (st & 1);
+}
+
+void hv_report_t8132_usb_port2(void)
+{
+#ifdef ENABLE_VGIC_MODULE
+    static u64 last_poll, last_plug_poll, resync_due, rr_t, rr_last;
+    static int plug = -1, rr_state;
+    static u32 rr_count;
+    static u32 last[6];
+    static u32 lines;
+    static bool seen;
+    u64 freq = mrs(CNTFRQ_EL0);
+    u64 now = hv_host_counter();
+
+    if (chip_id != T8132 || smp_id() != boot_cpu_idx || !freq || now - last_poll < freq / 20 ||
+        !hv_vgic3_spi_enabled(J715_PORT2_GSIV))
+        return;
+    last_poll = now;
+
+    u64 op = J715_PORT2_XHCI + (read32(J715_PORT2_XHCI) & 0xff);
+
+    /*
+     * Keeping the USB2 PHY in step with the port's eUSB2 repeater (see j715_port2_phy_resync):
+     *  - replug: hpm1 reports a new plug (absent -> present); the controller has reset the
+     *    repeater for it, so power the PHY on again in host mode, 300 ms later;
+     *  - dropped link: the host-disconnect latch is set while a plug is present but nothing is
+     *    connected (a high-speed reset just failed). A PHY power-cycle alone does not recover that;
+     *    reset hpm1 (Gaid, as aura's handoff does at boot) so it reconnects and resets the
+     *    repeater, put it back in S0, wait for the connection, then power the PHY on again.
+     *    Asynchronous across ticks; at most once per 5 s, 10 times a session.
+     * Proven from the proxy on 2026-12-05 (tools/usb_port2_reset_test.py --wait-replug / --gaid).
+     */
+    if (rr_state == 1) {                       /* hpm1 resetting */
+        u8 mode[4] = {0}, ps = 0xff, zero = 0;
+        if (now - rr_t >= freq / 2 && j715_hpm1_read(0x03, mode, 4) == 0 && !memcmp(mode, "APP ", 4)) {
+            if (j715_hpm1_read(0x20, &ps, 1) == 0 && ps != 0) {
+                j715_hpm1_write(0x09, &zero, 1);
+                j715_hpm1_write(0x08, (const u8 *)"SSPS", 4);
+            }
+            printf("HV: J715 port2 hpm1 back after reset (power state %u)\n", ps);
+            rr_state = 2;
+            rr_t = now;
+        } else if (now - rr_t > freq * 10) {
+            printf("HV: J715 port2 hpm1 did not come back after reset\n");
+            rr_state = 0;
+        }
+    } else if (rr_state == 2 && now - rr_t >= freq * 3 / 10) {   /* waiting for the connection */
+        u8 st = 0;
+        if (j715_hpm1_read(0x1a, &st, 1) == 0 && (st & 1) && (st & BIT(5)) && (st & BIT(6))) {
+            j715_port2_phy_resync("after repeater reset");
+            plug = 1;
+            rr_state = 0;
+        } else if (now - rr_t > freq * 5) {
+            printf("HV: J715 port2 hpm1 STATUS %02x: no connection after reset\n", st);
+            plug = st & 1;
+            rr_state = 0;
+        }
+    } else if (!rr_state && now - last_plug_poll >= freq / 4) {
+        /* Not while hpm1 is reconnecting after a reset: its plug flaps then, and a flap read as a
+         * replug would power-cycle the PHY a second time, which desyncs it again. */
+        last_plug_poll = now;
+        int pp = j715_port2_plug_present();
+        if (pp >= 0) {
+            if (plug == 0 && pp == 1)
+                resync_due = now + freq * 3 / 10;
+            if (plug != pp && lines < 400) {
+                printf("HV: J715 port2 hpm1: plug %s\n", pp ? "present" : "absent");
+                lines++;
+            }
+            plug = pp;
+        }
+    }
+    if (!rr_state && resync_due && now >= resync_due) {
+        j715_port2_phy_resync("replug");
+        resync_due = 0;
+    }
+    if (!rr_state && rr_count < 10 && plug == 1 && now - rr_last >= freq * 5) {
+        u32 sc1 = read32(op + 0x400), sig = read32(J715_PORT2_USB2PHY + 0x08);
+        if ((sig & J715_SIG_HOSTDISC) && !(sc1 & 1)) {
+            printf("HV: J715 port2 link dropped (PORTSC1 %08x, SIG %08x): resetting hpm1 for the "
+                   "eUSB2 repeater\n", sc1, sig);
+            if (j715_hpm1_write(0x08, (const u8 *)"Gaid", 4) == 0) {
+                rr_state = 1;
+                rr_t = now;
+            }
+            rr_last = now;
+            rr_count++;
+        }
+    }
+
+    u32 cur[6] = {
+        read32(op + 0x400),               /* PORTSC port 1 (USB2) */
+        read32(op + 0x410),               /* PORTSC port 2 (USB3) */
+        read32(op + 0x00) & 0x7,          /* USBCMD: R/S, HCRST, INTE */
+        read32(op + 0x04) & 0x1805,       /* USBSTS: HCH, HSE, CNR, HCE (not EINT/PCD) */
+        read32(J715_PORT2_USB2PHY + 0x04), /* USB2PHY CTL */
+        read32(J715_PORT2_USB2PHY + 0x08), /* USB2PHY SIG */
+    };
+    if ((seen && !memcmp(cur, last, sizeof(cur))) || lines >= 400)
+        return;
+
+    static const char *const speed[16] = {"-", "FS", "LS", "HS", "SS", "SSP"};
+    for (int i = 0; i < 2; i++) {
+        u32 sc = cur[i];
+        if (seen && sc == last[i])
+            continue;
+        u32 spd = (sc >> 10) & 0xf;
+        printf("HV: J715 port2 xHCI PORTSC%d %08x->%08x: ccs %u ped %u pr %u pls %u pp %u "
+               "speed %s chg%s%s%s%s%s%s\n",
+               i + 1, last[i], sc, sc & 1, (sc >> 1) & 1, (sc >> 4) & 1, (sc >> 5) & 0xf,
+               (sc >> 9) & 1, speed[spd] ? speed[spd] : "?", (sc & BIT(17)) ? " CSC" : "",
+               (sc & BIT(18)) ? " PEC" : "", (sc & BIT(19)) ? " WRC" : "",
+               (sc & BIT(20)) ? " OCC" : "", (sc & BIT(21)) ? " PRC" : "",
+               (sc & BIT(22)) ? " PLC" : "");
+        lines++;
+    }
+    if (!seen || memcmp(&cur[2], &last[2], 4 * sizeof(u32))) {
+        printf("HV: J715 port2 xHCI usbcmd %08x usbsts %08x; USB2PHY ctl %08x sig %08x\n", cur[2],
+               cur[3], cur[4], cur[5]);
+        lines++;
+    }
+    memcpy(last, cur, sizeof(cur));
+    seen = true;
+#endif
+}

@@ -1262,6 +1262,11 @@ int pcie_ans_power_on(void)
     return 0;
 }
 
+bool pcie_is_initialized(void)
+{
+    return pcie_initialized;
+}
+
 int pcie_shutdown(void)
 {
     if (chip_id == T8140) {

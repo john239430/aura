@@ -23,6 +23,7 @@
 #include "sptm_virt_priv.h"
 #include "string.h"
 #include "uartproxy.h"
+#include "utils.h"
 #include "usb.h"
 #include "utils.h"
 #include "xnuboot.h"
@@ -462,16 +463,22 @@ bool sptm_virt_sample_fiq(u64 *regs)
     bool gl = in_gl12();
     u64 pc = gl ? mrs(SYS_IMP_APL_ELR_GL1) : mrs(ELR_EL2);
     if (sptm_sample_prints++ < sptm_virt_sample_max) {
+        /* TEMP (diagnostic): same console-drain gap as nv2_enter_os's own checkpoints -- without
+         * this, a sample print queued here would sit in the ring buffer forever, same reasoning
+         * as the other TEMP iodev_console_kick() calls added tonight. */
+        iodev_console_kick();
         printf("SPTM-virt[sample c%d]: guest pc=0x%lx%s sp=0x%lx x0=0x%lx x1=0x%lx x8=0x%lx "
                "x19=0x%lx x29=0x%lx lr=0x%lx\n",
                smp_id(), pc, gl ? " (GL1)" : "", mrs(SP_EL1), regs[0], regs[1], regs[8], regs[19],
                regs[29], regs[30]);
+        iodev_console_kick();
         u64 fp = regs[29];
         for (int i = 0; i < 8 && fp; i++) {
             u64 nfp, lr;
             if (!sptm_virt_el1_va_read64(fp, &nfp) || !sptm_virt_el1_va_read64(fp + 8, &lr))
                 break;
             printf("SPTM-virt[sample]:   frame %d lr 0x%lx\n", i, lr);
+            iodev_console_kick();
             if (nfp <= fp)
                 break;
             fp = nfp;
@@ -513,10 +520,25 @@ void sptm_virt_cpu_arm(void)
     msr(SYS_IMP_APL_GXF_CONFIG_EL1, GXF_CONFIG_EN);
     sysop("isb");
 
+    iodev_console_kick();
+    printf("SPTM-virt[ckpt]: before sptm_virt_world_arm\n");
+    iodev_console_kick();
     sptm_virt_world_arm(cpu);
+    iodev_console_kick();
+    printf("SPTM-virt[ckpt]: before sptm_virt_cl4_seed\n");
+    iodev_console_kick();
     sptm_virt_cl4_seed(cpu);
+    iodev_console_kick();
+    printf("SPTM-virt[ckpt]: before sptm_virt_amx_host\n");
+    iodev_console_kick();
     sptm_virt_amx_host();
+    iodev_console_kick();
+    printf("SPTM-virt[ckpt]: before sptm_virt_sample_arm_here\n");
+    iodev_console_kick();
     sptm_virt_sample_arm_here();
+    iodev_console_kick();
+    printf("SPTM-virt[ckpt]: sptm_virt_cpu_arm sub-steps done\n");
+    iodev_console_kick();
     if (sptm_virt_s2r_early_s2 == (u32)cpu + 1) {
         sptm_virt_s2r_early_s2 = 0;
         nv2_l1_stage2_enable_here();
@@ -569,7 +591,14 @@ void sptm_virt_cpu_enters_xnu(int cpu)
     nv2_hcr_update(0, HCR_TWE);
     sptm_virt_ctrr_publish_rorgn();
     sptm_virt_s2_enter_xnu(cpu);
-    if (sptm_virt_wfi_watch)
+    /*
+     * From M4 on (cpu_features->unsafe_wfi), executing a real wfi can lose the core's register
+     * state outright (Apple locked CYC_OVRD; aura already avoids wfi in its own code via
+     * smp_set_wfe_mode). Trap the guest's WFIs unconditionally on those cores so the existing
+     * sptm_virt_el1_wfx fallthrough (sptm_virt_park_report + skip past, no real wfi) protects XNU
+     * too, not just aura itself.
+     */
+    if (sptm_virt_wfi_watch || cpu_features->unsafe_wfi)
         nv2_hcr_update(HCR_TWI | (sptm_virt_wfi_watch > 1 ? HCR_TWE : 0), 0);
 }
 
@@ -735,3 +764,17 @@ void sptm_virt_cpu_reset(void)
 
     nv2_enter_os(sptm_reset_pa, 0, 0, 0);
 }
+
+/*
+ * iodev.c's fixed iodevs[] table references iodev_log unconditionally, but the only
+ * definition of it lives in kboot.c, which SPTM_VIRT builds no longer link (see the
+ * Makefile). A no-op stand-in is enough: nothing in a macOS trace build reads the
+ * kboot ring-buffer log, so an iodev that always answers "cannot write" is correct,
+ * not just a placeholder.
+ */
+static const struct iodev_ops iodev_log_ops = {0};
+struct iodev iodev_log = {
+    .ops = &iodev_log_ops,
+    .usage = USAGE_CONSOLE,
+    .lock = SPINLOCK_INIT,
+};

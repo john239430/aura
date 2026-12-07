@@ -38,6 +38,9 @@
 #define RTKIT_EP_IOREPORT 4
 #define RTKIT_EP_OSLOG    8
 
+/* The longest a resumed session's power reports are waited for (rtkit_boot_internal). */
+#define RTKIT_RESUME_TIMEOUT_US (3 * USEC_PER_SEC)
+
 #define MGMT_TYPE GENMASK(59, 52)
 
 #define MGMT_PWR_STATE GENMASK(15, 0)
@@ -699,6 +702,54 @@ static bool rtkit_windows_message(rtkit_dev_t *rtk, const struct asc_message *wi
     }
 }
 
+void rtkit_dump_oslog(rtkit_dev_t *rtk, const char *why, u32 bytes)
+{
+    struct rtkit_buffer *b = rtk ? &rtk->oslog_bfr : NULL;
+    if (!b || !b->bfr || !b->sz) {
+        printf("rtkit-oslog (%s): no buffer\n", why);
+        return;
+    }
+    if (bytes > b->sz)
+        bytes = b->sz;
+    dc_civac_range(b->bfr, bytes);
+    printf("rtkit-oslog (%s): buffer %p size %#zx, dumping %u bytes\n", why, b->bfr, b->sz, bytes);
+    const u8 *p = b->bfr;
+    for (u32 i = 0; i < bytes; i += 32) {
+        printf("oslog %04x:", i);
+        for (u32 j = i; j < i + 32 && j < bytes; j++)
+            printf(" %02x", p[j]);
+        printf("\n");
+    }
+}
+
+void rtkit_dump_syslog(rtkit_dev_t *rtk, const char *why)
+{
+    if (!rtk || !rtk->syslog_bfr.bfr || !rtk->syslog_cnt || !rtk->syslog_size ||
+        (u64)(rtk->syslog_size + sizeof(struct syslog_log)) * rtk->syslog_cnt > rtk->syslog_bfr.sz) {
+        printf("rtkit-syslog (%s): no usable syslog buffer\n", why);
+        return;
+    }
+    u64 stride = rtk->syslog_size + sizeof(struct syslog_log);
+    u32 shown = 0;
+    for (u32 i = 0; i < rtk->syslog_cnt && shown < 48; i++) {
+        struct syslog_log *e = (struct syslog_log *)((u8 *)rtk->syslog_bfr.bfr + i * stride);
+        dc_civac_range(e, stride); /* the coprocessor wrote this by DMA */
+        if (!e->msg[0])
+            continue;
+        char ctx[25], line[121];
+        u32 n = 0;
+        for (; n < 24 && e->context[n]; n++)
+            ctx[n] = e->context[n];
+        ctx[n] = 0;
+        for (n = 0; n < 120 && n < rtk->syslog_size && e->msg[n] && e->msg[n] != '\n'; n++)
+            line[n] = e->msg[n];
+        line[n] = 0;
+        printf("rtkit-syslog (%s) [%u] %s: %s\n", why, i, ctx, line);
+        shown++;
+    }
+    printf("rtkit-syslog (%s): %u line(s)\n", why, shown);
+}
+
 int rtkit_service_quiet(rtkit_dev_t *rtk, int max_msgs)
 {
     if (!rtk || !rtk->windows_mode || !rtk->boot_started || !rtk->pool_mapped ||
@@ -1065,7 +1116,27 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
 
     u32 msgtype;
     msgtype = FIELD_GET(MGMT_TYPE, msg.msg0);
-    if (msgtype != MGMT_MSG_HELLO) {
+    /*
+     * An IOP whose session is fully up (an earlier aura stage opened it) answers the wakeup with
+     * its power state and no HELLO: that is the adopt case (rtkit_boot_or_adopt), not a failure.
+     */
+    if (!warm && msgtype == MGMT_MSG_IOP_PWR_STATE_ACK) {
+        rtk->iop_power = FIELD_GET(MGMT_PWR_STATE, msg.msg0);
+        rtkit_printf("IOP answered the wakeup with power state %#x and no HELLO: session already up\n",
+                     rtk->iop_power);
+        rtk->no_hello = true;
+        return false;
+    }
+    /*
+     * An earlier client may already have acknowledged this IOP's HELLO: on J715 the survivor probe
+     * (tools/smc_probe.py) sends the SMC a HELLO ack, after which the SMC's next word is its endpoint
+     * map. Take the handshake up from there instead of failing (2026-12-06: "expected HELLO but got
+     * message with type 0x08").
+     */
+    bool resumed = msgtype == MGMT_MSG_EPMAP;
+    if (resumed) {
+        rtkit_printf("HELLO already acknowledged by an earlier client; resuming at the endpoint map\n");
+    } else if (msgtype != MGMT_MSG_HELLO) {
         rtkit_printf("expected HELLO but got message with type 0x%02x", msgtype);
 
         return false;
@@ -1076,21 +1147,23 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     max_ver = FIELD_GET(MGMT_MSG_HELLO_MAXVER, msg.msg0);
     want_ver = min(RTKIT_MAX_VERSION, max_ver);
 
-    if (min_ver > RTKIT_MAX_VERSION || max_ver < RTKIT_MIN_VERSION) {
+    if (!resumed && (min_ver > RTKIT_MAX_VERSION || max_ver < RTKIT_MIN_VERSION)) {
         rtkit_printf("supported versions [%d,%d] must overlap versions [%d,%d]\n",
                      RTKIT_MIN_VERSION, RTKIT_MAX_VERSION, min_ver, max_ver);
         return false;
     }
 
-    rtkit_printf("booting with version %d\n", want_ver);
+    if (!resumed) {
+        rtkit_printf("booting with version %d\n", want_ver);
 
-    msg.msg0 = FIELD_PREP(MGMT_TYPE, MGMT_MSG_HELLO_ACK);
-    msg.msg0 |= FIELD_PREP(MGMT_MSG_HELLO_MINVER, want_ver);
-    msg.msg0 |= FIELD_PREP(MGMT_MSG_HELLO_MAXVER, want_ver);
-    msg.msg1 = RTKIT_EP_MGMT;
-    if (!asc_send(rtk->asc, &msg)) {
-        rtkit_printf("couldn't send HELLO ack\n");
-        return false;
+        msg.msg0 = FIELD_PREP(MGMT_TYPE, MGMT_MSG_HELLO_ACK);
+        msg.msg0 |= FIELD_PREP(MGMT_MSG_HELLO_MINVER, want_ver);
+        msg.msg0 |= FIELD_PREP(MGMT_MSG_HELLO_MAXVER, want_ver);
+        msg.msg1 = RTKIT_EP_MGMT;
+        if (!asc_send(rtk->asc, &msg)) {
+            rtkit_printf("couldn't send HELLO ack\n");
+            return false;
+        }
     }
 
     bool has_crashlog = false;
@@ -1099,8 +1172,11 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     bool has_syslog = false;
     bool has_oslog = false;
     bool got_epmap = false;
+    bool have_epmap_msg = resumed; /* the endpoint map word already in hand */
     while (!got_epmap) {
-        if (!asc_recv_timeout(rtk->asc, &msg, USEC_PER_SEC)) {
+        if (have_epmap_msg)
+            have_epmap_msg = false;
+        else if (!asc_recv_timeout(rtk->asc, &msg, USEC_PER_SEC)) {
             rtkit_printf("couldn't receive message while waiting for endpoint map\n");
             return false;
         }
@@ -1177,8 +1253,26 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
                   (has_oslog && !rtkit_start_ep(rtk, RTKIT_EP_OSLOG))))
         return false;
 
-    if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON, timeout_usec, "IOP"))
-        return false;
+    /*
+     * A resumed handshake's wakeup went out while the IOP still waited for the endpoint map reply,
+     * and J715's SMC never answers it (2026-12-06: an unbounded wait here hung the proxy for good).
+     * Ask for the power state again now that the handshake is complete, and never wait unbounded.
+     */
+    if (resumed) {
+        msg.msg0 = FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) |
+                   FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_INIT);
+        msg.msg1 = RTKIT_EP_MGMT;
+        if (!asc_send(rtk->asc, &msg)) {
+            rtkit_printf("unable to send the power request after resuming\n");
+            return false;
+        }
+    }
+    u32 iop_timeout = timeout_usec ? timeout_usec : (resumed ? RTKIT_RESUME_TIMEOUT_US : 0);
+    if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON, iop_timeout, "IOP")) {
+        if (!resumed || rtk->crashed)
+            return false;
+        rtkit_printf("resumed session: no IOP power report, going on (the endpoint must answer)\n");
+    }
 
     /* this enables syslog */
     msg.msg0 =
@@ -1190,8 +1284,11 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     }
 
     if (timeout_usec &&
-        !rtkit_wait_for_power(rtk, &rtk->ap_power, RTKIT_POWER_ON, timeout_usec, "AP"))
-        return false;
+        !rtkit_wait_for_power(rtk, &rtk->ap_power, RTKIT_POWER_ON, timeout_usec, "AP")) {
+        if (!resumed || rtk->crashed)
+            return false;
+        rtkit_printf("resumed session: no AP power report, going on (the endpoint must answer)\n");
+    }
 
     return true;
 }
@@ -1210,7 +1307,7 @@ bool rtkit_boot(rtkit_dev_t *rtk)
  * IOP power state only just after a 2 s wait gave up. Give the report 6 s: it costs nothing when
  * the firmware is quick, and a start that gives up early can't be retried cleanly.
  */
-#define RTKIT_WARM_TIMEOUT_US (6 * USEC_PER_SEC)
+#define RTKIT_WARM_TIMEOUT_US (15 * USEC_PER_SEC) /* J715 ANS: 6 s was not always enough (2026-12-06) */
 
 bool rtkit_boot_warm(rtkit_dev_t *rtk, u32 last_mask)
 {
@@ -1232,7 +1329,8 @@ bool rtkit_boot_or_adopt(rtkit_dev_t *rtk, bool *adopted)
     bool running = asc_cpu_running(rtk->asc);
 
     *adopted = false;
-    if (rtkit_boot(rtk))
+    /* Bounded: nothing a running IOP does (or fails to do) may hang the caller (J715 SMC, 2026-12-06). */
+    if (rtkit_boot_internal(rtk, 5 * USEC_PER_SEC, false, 0))
         return true;
     if (!running || !rtk->no_hello)
         return false;

@@ -527,6 +527,37 @@ static bool sptm_virt_aura_guard_fault(u64 *regs, bool gl)
         sysop("wfe");
 }
 
+/* TEMP diagnostic (cont.127/128): the reset-trap's 3 stage-2 aborts always include pmgr+0x1c00
+ * and mcc+0x41c00 right before XNU's watchdog-reset decision (decoded via adt_lookup2.py against
+ * a live ADT capture: pmgr base 0x388280000, mcc reg[8] base 0x222000000). Hook just these 2 pages
+ * to see whether supplying a benign value instead of letting the real (denied) access propagate
+ * as an unhandled fault changes the outcome -- a real experiment, not a guess. */
+static bool sptm_virt_pm_probe_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    static u32 n;
+
+    if (n++ < 40) {
+        iodev_console_kick();
+        if (write)
+            printf("SPTM-virt[pmprobe]: wr [0x%lx] w%d <- 0x%lx pc 0x%lx (dropped)\n", addr, width,
+                   *val, ctx->elr);
+        else
+            printf("SPTM-virt[pmprobe]: rd [0x%lx] w%d -> faking 0x0 pc 0x%lx\n", addr, width,
+                   ctx->elr);
+        iodev_console_kick();
+    }
+    if (!write)
+        *val = 0;
+    return true;
+}
+
+static void sptm_virt_pm_probe_setup(void)
+{
+    hv_map_hook(0x388280000, sptm_virt_pm_probe_hook, 0x4000);
+    hv_map_hook(0x222040000, sptm_virt_pm_probe_hook, 0x4000);
+    printf("SPTM-virt[pmprobe]: hooked pmgr page 0x388280000 and mcc page 0x222040000\n");
+}
+
 void sptm_virt_s2_setup(void)
 {
     hv_pt_init(); /* programs this CPU's VTCR/VTTBR */
@@ -548,6 +579,7 @@ void sptm_virt_s2_setup(void)
     sptm_virt_amcc_watch();
     sptm_virt_s2_split_ctrr_blocks();
     sptm_virt_reset_guard_setup();
+    sptm_virt_pm_probe_setup();
     /* After the guard, whose pages the sleep path leaves alone. */
     /*
      * Keep the proxy link's power domains whichever transport carries it. Only the DWC3 CDC
@@ -615,9 +647,14 @@ bool sptm_virt_s2_dabort_gl(u64 *regs)
     if (sptm_virt_aura_guard_fault(regs, true))
         return true;
     sptm_virt_fill_ctx(&ctx, regs, true);
-    if (n++ < 8)
-        printf("SPTM-virt[s2]: stage-2 abort from SPTM (GL1) pc=0x%lx far=0x%lx esr=0x%lx\n",
-               ctx.elr, ctx.far, ctx.esr);
+    if (n++ < 8) {
+        u64 ipa = ((mrs(HPFAR_EL2) & GENMASK(43, 4)) << 8) | (ctx.far & 0x3fff);
+        iodev_console_kick();
+        printf("SPTM-virt[s2]: stage-2 abort from SPTM (GL1) pc=0x%lx far=0x%lx ipa=0x%lx esr=0x%lx "
+               "x0=0x%lx x19=0x%lx x20=0x%lx x21=0x%lx\n",
+               ctx.elr, ctx.far, ipa, ctx.esr, regs[0], regs[19], regs[20], regs[21]);
+        iodev_console_kick();
+    }
     if (!hv_handle_dabort(&ctx))
         return false;
     memcpy(regs, ctx.regs, 31 * sizeof(u64));
@@ -632,17 +669,38 @@ bool sptm_virt_s2_dabort_gl(u64 *regs)
 static void sptm_virt_s2_activity(struct exc_info *ctx)
 {
     static u64 n, n_last, t_last;
+    static u64 last_ipa;
+    /* TEMP (overhead-vs-wrong-value diagnostic): inter-trap gap on repeats of the SAME ipa, as a
+     * direct measurement of the real per-poll round-trip cost XNU is paying under virtualization. */
+    static u64 prev_now, prev_ipa, gap_sum, gap_max, gap_n;
     u64 now = mrs(CNTPCT_EL0), f = mrs(CNTFRQ_EL0);
+    /* Fresh every call (this core's own banked HPFAR_EL2, still valid for this exact fault): the
+     * IPA actually trapped, not just the guest VA -- cheap, so compute it even on calls that don't
+     * print, so the print always has the IPA for ITS OWN last call, not a stale/interleaved one. */
+    last_ipa = ((mrs(HPFAR_EL2) & GENMASK(43, 4)) << 8) | (ctx->far & 0x3fff);
+    if (prev_now && last_ipa == prev_ipa) {
+        u64 gap = now - prev_now;
+        gap_sum += gap;
+        gap_n++;
+        if (gap > gap_max)
+            gap_max = gap;
+    }
+    prev_now = now;
+    prev_ipa = last_ipa;
     n++;
     if (!t_last)
         t_last = now;
     if (now - t_last < 10 * f)
         return;
-    printf("SPTM-virt[s2 traps]: %lu in the last %lu s (%lu in all), the last far 0x%lx esr 0x%lx "
-           "pc 0x%lx\n",
-           n - n_last, (now - t_last) / f, n, ctx->far, ctx->esr, ctx->elr);
+    iodev_console_kick();
+    printf("SPTM-virt[s2 traps]: %lu in the last %lu s (%lu in all), the last far 0x%lx ipa 0x%lx "
+           "esr 0x%lx pc 0x%lx avg-gap %lu us max-gap %lu us (n=%lu)\n",
+           n - n_last, (now - t_last) / f, n, ctx->far, last_ipa, ctx->esr, ctx->elr,
+           gap_n ? gap_sum * 1000000 / gap_n / f : 0, gap_max * 1000000 / f, gap_n);
+    iodev_console_kick();
     n_last = n;
     t_last = now;
+    gap_sum = gap_max = gap_n = 0;
 }
 
 /* A stage-2 abort from the OS at virtual EL2: a trapped page, emulated by the HV's MMIO code. */

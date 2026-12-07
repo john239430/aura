@@ -123,6 +123,25 @@ CFG += CHAINLOADING
 CARGO_FLAGS += --features chainload
 endif
 
+# AUTOLAUNCH=1 (with WINDOWS=1): when no host comes during the proxy window and no payload is found, launch
+# Windows from the internal SSD by itself (src/hv/windows/native_launch.c; BOOT-WITHOUT-MAC.md). Never in
+# development builds: a slow host reconnect after a chainload would start Windows.
+ifeq ($(AUTOLAUNCH),1)
+ifneq ($(WINDOWS),1)
+$(error AUTOLAUNCH=1 requires WINDOWS=1)
+endif
+CFG += AURA_AUTOLAUNCH
+# AUTOLAUNCH_DISK_GUID=<partition GUID>: the SSD partition with Windows' disk, built in. Without it the
+# launcher finds the one partition that holds a Windows disk (read only; native_launch.c).
+ifneq ($(AUTOLAUNCH_DISK_GUID),)
+AUTOLAUNCH_GUID_BYTES := $(shell python3 -c "import sys, uuid; print(','.join('0x%02x' % b for b in uuid.UUID(sys.argv[1]).bytes_le))" $(AUTOLAUNCH_DISK_GUID))
+ifeq ($(AUTOLAUNCH_GUID_BYTES),)
+$(error AUTOLAUNCH_DISK_GUID is not a GUID)
+endif
+CFLAGS += -DAURA_AUTOLAUNCH_DISK_GUID_BYTES="$(AUTOLAUNCH_GUID_BYTES)"
+endif
+endif
+
 # Select an ESP-loaded image and omit the embedded Stage 1 configuration.
 # Transport and handoff special cases remain scoped to their supported chips;
 # the option does not imply hardware qualification on every platform.
@@ -247,14 +266,16 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 ifeq ($(WINDOWS),1)
 HV_OBJECTS := $(patsubst %,hv/windows/%, \
 	hv.o hv_aic.o hv_asm.o hv_exc.o hv_vgic.o hv_psci.o \
-	hv_aic_alias.o fb_capture.o windows_compat.o windows_n1.o serial_capture.o mtp_handoff.o \
-	hv_xfer.o) \
+	hv_aic_alias.o fb_capture.o windows_compat.o windows_n1.o serial_capture.o mtp_handoff.o hv_xhci.o \
+	hv_hostsvc.o hv_xfer.o hv_gpu.o hv_cppc.o hv_vnvme.o hv_battery.o hv_wlan.o native_launch.o) \
 	hv/hv_vm.o hv/hv_virtio.o hv/hv_vuart.o hv/hv_wdt.o hv/hv_sprr.o
 endif
 
 OBJECTS := \
 	boot_storage.o \
 	adt.o \
+	adt_rewrite.o \
+	fat32_ro.o \
 	afk.o \
 	aic.o \
 	asc.o \
@@ -282,9 +303,6 @@ OBJECTS := \
 	iova.o \
 	isp.o \
 	j873.o \
-	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp_t8122.o \
-	kboot_t6020_compat.o \
-	kboot_display_handoff.o kboot_display_facts.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o \
 	main.o boot_options.o \
 	mitigations.o \
 	mcc.o \
@@ -324,6 +342,21 @@ OBJECTS := \
 
 ifeq ($(SPTM_VIRT),1)
 OBJECTS += nv2.o nv2_asm.o sptm_virt.o sptm_virt_cl4.o sptm_virt_gl.o sptm_virt_s2.o sptm_virt_s2r.o sptm_virt_s2r_soc.o sptm_virt_gpu.o s2r_dcp_pkt.o
+CFG += SPTM_VIRT
+else ifeq ($(NO_KBOOT),1)
+# No Linux kboot tree (Windows and agx16 builds, which never boot Linux), through the same gates as
+# SPTM_VIRT in proxy.c/main.c/payload.c/boot_storage.c: ~320 KiB that otherwise pushes the stage-1
+# image past its file limit (aura-raw.ld).
+CFG += NO_KBOOT
+OBJECTS += no_kboot.o
+else
+# The Linux kboot tree is gated out of SPTM_VIRT builds (proxy.c/main.c/payload.c/
+# boot_storage.c), the same way it already is for SPTM_VIRT_ESP -- a macOS-tracing build
+# never services a kboot proxy command, and the ~320 KiB this tree costs is otherwise
+# enough on its own to push a Stage 1 image past the DCP log buffer limit (aura-raw.ld).
+OBJECTS += kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp_t8122.o \
+	kboot_t6020_compat.o \
+	kboot_display_handoff.o kboot_display_facts.o kboot_gpu26.o kboot_gpu_t6031.o kboot_t6031.o
 endif
 ifeq ($(AURACTL),1)
 OBJECTS += sptm_virt_ctl.o
@@ -333,11 +366,15 @@ OBJECTS += sptm_virt_esp.o sptm_virt_esp_plan.o sha256.o
 endif
 
 FP_OBJECTS := \
-	kboot_gpu.o kboot_gpu_t8152.o kboot_gpu_m4.o \
 	math/expf.o \
 	math/exp2f_data.o \
 	math/powf.o \
 	math/powf_data.o
+ifneq ($(SPTM_VIRT),1)
+ifneq ($(NO_KBOOT),1)
+FP_OBJECTS += kboot_gpu.o kboot_gpu_t8152.o kboot_gpu_m4.o
+endif
+endif
 
 BUILD_OBJS := $(patsubst %,build/%,$(OBJECTS))
 BUILD_FP_OBJS := $(patsubst %,build/%,$(FP_OBJECTS))

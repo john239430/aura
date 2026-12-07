@@ -176,7 +176,11 @@ static void *load_cpio(void *p, size_t size)
         return NULL;
     }
 
+#if defined(SPTM_VIRT) || defined(NO_KBOOT)
+    panic("payload: Linux initramfs loading is gated out of SPTM_VIRT builds\n");
+#else
     kboot_set_initrd(p, size);
+#endif
     return ((u8 *)p) + size;
 }
 
@@ -330,7 +334,11 @@ static bool check_var(u8 **p)
     } else if (IS_VAR("tso=")) {
         enable_tso = val[0] == '1';
     } else if (IS_VAR("hib=")) {
+#if defined(SPTM_VIRT) || defined(NO_KBOOT)
+        printf("Payload: hib= is gated out of SPTM_VIRT builds (no Linux kboot handoff)\n");
+#else
         kboot_request_hibernate_layout(val[0] == '1');
+#endif
     } else {
         printf("Unknown variable %.*s\n", (int)(val - (char *)*p - 1), (char *)*p);
     }
@@ -550,6 +558,20 @@ int payload_run(void)
     }
 
     if (kernel && fdt) {
+#if defined(SPTM_VIRT) || defined(NO_KBOOT)
+        /*
+         * The whole Linux kboot/DT/display/GPU-initdata/PCIe tree is gated out of SPTM_VIRT
+         * builds (see the Makefile): kboot.o is not linked, so every kboot_* call below would
+         * be an undefined symbol, and linking it back in is what pushed a Stage 1 image past
+         * the DCP log buffer limit (aura-raw.ld _file_limit). A macOS trace build never takes
+         * boot=/chainload= to a Linux kernel+fdt in the first place (run_guest_sptm.py drives
+         * entry directly, not through this payload dispatch) -- reaching here would mean one
+         * did anyway, so fail loudly rather than silently do nothing.
+         */
+        printf("Payload: Linux kboot handoff is gated out of SPTM_VIRT builds\n");
+        next_stage.entry = NULL;
+        return -1;
+#else
 #ifdef BRINGUP
         /*
          * A BRINGUP build skips MMU, MCC, AIC and SMP init: no carveouts are unmapped and no
@@ -649,6 +671,7 @@ int payload_run(void)
             nvme_shutdown();
         }
         return -1;
+#endif /* SPTM_VIRT */
     } else if (kernel && !fdt) {
         printf("ERROR: Kernel found but no devicetree for %s available.\n", expect_compatible);
     } else if (!kernel && fdt) {

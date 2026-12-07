@@ -6,6 +6,7 @@
 #include "arm_cpu_regs.h"
 #include "cpu_regs.h"
 #include "gxf.h"
+#include "iodev.h"
 #include "malloc.h"
 #include "memory.h"
 #include "smp.h"
@@ -1816,6 +1817,12 @@ void nv2_enter_os(u64 entry, u64 a0, u64 a1, u64 a2)
     msr(SYS_HFGITR_EL2, HFGITR_VMALLE1_ALL);
     msr(SYS_ICH_HCR, 0);
     msr(CNTP_CTL_EL0, 0);
+    printf("SPTM-virt[ckpt]: about to write HCR_EL2=0x%lx (before: 0x%lx)\n", hcr, mrs(HCR_EL2));
+    /* TEMP (diagnostic): aura's own main loop (main.c) is what normally drains the USB TX
+     * descriptor ring via iodev_handle_events; it never runs again once this function heads
+     * into the guest, so a console write queued after this point may never actually leave the
+     * wire even though the call succeeds. Force one drain here to see if that's really it. */
+    iodev_console_kick();
     msr(HCR_EL2, hcr);
     sysop("isb");
 
@@ -1823,5 +1830,8 @@ void nv2_enter_os(u64 entry, u64 a0, u64 a1, u64 a2)
     if (nv2_guarded)
         sptm_virt_cpu_arm();
 
+    iodev_console_kick();
+    printf("SPTM-virt[ckpt]: nv2_enter_os about to ERET, entry=0x%lx a0=0x%lx\n", entry, a0);
+    iodev_console_kick();
     nv2_enter_el1h(entry, a0, a1, a2);
 }

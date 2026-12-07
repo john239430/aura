@@ -142,6 +142,7 @@ class UartInterface(Reloadable):
     def __init__(self, device=None, debug=False):
         self.debug = debug
         self.devpath = None
+        self.hv_reopen = False  # reopen+resync across a USB re-enum during the HV guest run
         if device is None:
             device = os.environ.get("AURADEVICE", self.DEFAULT_UART_DEV)
         if isinstance(device, str):
@@ -269,71 +270,91 @@ class UartInterface(Reloadable):
         to a different command (left over from an earlier request whose wait
         timed out) is discarded instead of raising UartCMDError."""
         reply = b''
+        reopens = 0
         while True:
-            if not reply or reply[-1] != 255:
-                reply = b''
+            try:
+                if not reply or reply[-1] != 255:
+                    reply = b''
+                    reply += self.readfull(1)
+                    if reply != b"\xff":
+                        self.unkhandler(reply)
+                        continue
+                else:
+                    reply = b'\xff'
                 reply += self.readfull(1)
-                if reply != b"\xff":
+                if reply != b"\xff\x55":
                     self.unkhandler(reply)
                     continue
-            else:
-                reply = b'\xff'
-            reply += self.readfull(1)
-            if reply != b"\xff\x55":
-                self.unkhandler(reply)
-                continue
-            reply += self.readfull(1)
-            if reply != b"\xff\x55\xaa":
-                self.unkhandler(reply)
-                continue
-            reply += self.readfull(1)
-            cmdin = struct.unpack("<I", reply)[0]
-            if cmdin == self.REQ_EVENT:
-                reply += self.readfull(self.EVENT_HDR_LEN - 4)
-                data_len, event_type = struct.unpack("<HH", reply[4:])
-                reply += self.readfull(data_len + 4)
+                reply += self.readfull(1)
+                if reply != b"\xff\x55\xaa":
+                    self.unkhandler(reply)
+                    continue
+                reply += self.readfull(1)
+                cmdin = struct.unpack("<I", reply)[0]
+                if cmdin == self.REQ_EVENT:
+                    reply += self.readfull(self.EVENT_HDR_LEN - 4)
+                    data_len, event_type = struct.unpack("<HH", reply[4:])
+                    reply += self.readfull(data_len + 4)
+                    if self.debug:
+                        print(">>", hexdump(reply))
+                    checksum = struct.unpack("<I", reply[-4:])[0]
+                    ccsum = self.data_checksum(reply[:-4])
+                    if checksum != ccsum:
+                        print("Event checksum error: Expected 0x%08x, got 0x%08x"%(checksum, ccsum))
+                        raise UartChecksumError()
+                    self.handle_event(EVENT(event_type), reply[self.EVENT_HDR_LEN:-4])
+                    reply = b''
+                    continue
+
+                reply += self.readfull(self.REPLY_LEN - 4)
                 if self.debug:
                     print(">>", hexdump(reply))
-                checksum = struct.unpack("<I", reply[-4:])[0]
-                ccsum = self.data_checksum(reply[:-4])
+                status, data, checksum = struct.unpack("<i24sI", reply[4:])
+                ccsum = self.checksum(reply[:-4])
                 if checksum != ccsum:
-                    print("Event checksum error: Expected 0x%08x, got 0x%08x"%(checksum, ccsum))
+                    print("Reply checksum error: Expected 0x%08x, got 0x%08x"%(checksum, ccsum))
                     raise UartChecksumError()
-                self.handle_event(EVENT(event_type), reply[self.EVENT_HDR_LEN:-4])
+
+                if cmdin != cmd:
+                    if cmdin == self.REQ_BOOT and status == self.ST_OK:
+                        self.handle_boot(data)
+                        reply = b''
+                        continue
+                    if drop_stale:
+                        print("Dropped stale reply: expected 0x%08x, got 0x%08x"%(cmd, cmdin), file=sys.stderr)
+                        reply = b''
+                        continue
+                    raise UartCMDError("Reply command mismatch: Expected 0x%08x, got 0x%08x"%(cmd, cmdin))
+                if status != self.ST_OK:
+                    if status == self.ST_BADCMD:
+                        raise UartRemoteError("Reply error: Bad Command")
+                    elif status == self.ST_INVAL:
+                        raise UartRemoteError("Reply error: Invalid argument")
+                    elif status == self.ST_XFERERR:
+                        raise UartRemoteError("Reply error: Data transfer failed")
+                    elif status == self.ST_CSUMERR:
+                        raise UartRemoteError("Reply error: Data checksum failed")
+                    else:
+                        raise UartRemoteError("Reply error: Unknown error (%d)"%status)
+                return data
+            except SerialException:
+                if not self.hv_reopen or reopens >= 20:
+                    raise
+                # The Air's USB re-enumeration after a drop can take longer than
+                # _kis_reopen's own 10s node-wait, so retry it for ~40s total.
+                reopened = False
+                for _ in range(6):
+                    if self._kis_reopen():
+                        reopened = True
+                        break
+                    time.sleep(1)
+                if not reopened:
+                    raise
+                reopens += 1
+                self.dev.timeout = None  # the guest-run wait is blocking; _kis_reopen set 3s
+                print("proxy: USB re-enumerated mid-guest; reopened, resyncing frames", file=sys.stderr, flush=True)
                 reply = b''
                 continue
-
-            reply += self.readfull(self.REPLY_LEN - 4)
-            if self.debug:
-                print(">>", hexdump(reply))
-            status, data, checksum = struct.unpack("<i24sI", reply[4:])
-            ccsum = self.checksum(reply[:-4])
-            if checksum != ccsum:
-                print("Reply checksum error: Expected 0x%08x, got 0x%08x"%(checksum, ccsum))
-                raise UartChecksumError()
-
-            if cmdin != cmd:
-                if cmdin == self.REQ_BOOT and status == self.ST_OK:
-                    self.handle_boot(data)
-                    reply = b''
-                    continue
-                if drop_stale:
-                    print("Dropped stale reply: expected 0x%08x, got 0x%08x"%(cmd, cmdin), file=sys.stderr)
-                    reply = b''
-                    continue
-                raise UartCMDError("Reply command mismatch: Expected 0x%08x, got 0x%08x"%(cmd, cmdin))
-            if status != self.ST_OK:
-                if status == self.ST_BADCMD:
-                    raise UartRemoteError("Reply error: Bad Command")
-                elif status == self.ST_INVAL:
-                    raise UartRemoteError("Reply error: Invalid argument")
-                elif status == self.ST_XFERERR:
-                    raise UartRemoteError("Reply error: Data transfer failed")
-                elif status == self.ST_CSUMERR:
-                    raise UartRemoteError("Reply error: Data checksum failed")
-                else:
-                    raise UartRemoteError("Reply error: Unknown error (%d)"%status)
-            return data
 
     def handle_boot(self, data):
         reason, code, info = struct.unpack("<IIQ", data[:16])
@@ -796,6 +817,7 @@ class AuraProxy(Reloadable):
     P_HV_WINDOWS_HEAP_HIGH_WATER = 0xc83
     P_HV_WINDOWS_N1_ACQUIRE = 0xc84
     P_HV_WINDOWS_ECPU_BOOT_STATE = 0xc86  # 0xc85: capture-kit EXIT_SNAPSHOT
+    P_HV_WINDOWS_HOSTSVC = 0xc87          # address of struct hostsvc_shared (src/hv/windows/hv_hostsvc.h)
     # Windows-only HvXfer bulk channel (src/hv/windows/hv_xfer.c); same opcode as m1n1 j813.
     P_HV_MAP_XFER = 0x1700
 
@@ -816,6 +838,23 @@ class AuraProxy(Reloadable):
     P_NVME_SHUTDOWN = 0xf01
     P_NVME_READ = 0xf02
     P_NVME_FLUSH = 0xf03
+    P_NVME_READ_BLOCKS = 0xf04
+    P_NVME_WRITE_BLOCKS = 0xf05
+    P_NVME_ZERO_BLOCKS = 0xf06
+    P_NVME_SET_FENCE = 0xf07
+    P_NVME_FENCE = 0xf08
+    P_XHCI_ANS_DISK = 0xf09
+    P_NATDISK_RESET = 0xf0a
+    P_NATDISK_ADD = 0xf0b
+    P_NATDISK_ENABLE = 0xf0c
+    P_SMC_OPEN = 0xf0d
+    P_SMC_READ = 0xf0e
+    P_SMC_WRITE32 = 0xf0f
+    P_SMC_KEY_INFO = 0xf10
+    P_SMC_KEY_BY_INDEX = 0xf11
+    P_SMC_POLL = 0xf12
+    P_WLAN_ENABLE = 0xf13
+    P_WINDOWS_NATIVE_LAUNCH = 0xf14
 
     P_MCC_GET_CARVEOUTS = 0x1000
 
@@ -1324,6 +1363,10 @@ class AuraProxy(Reloadable):
     def hv_windows_heap_high_water(self):
         return self.request(self.P_HV_WINDOWS_HEAP_HIGH_WATER)
 
+    def hv_windows_hostsvc(self):
+        """Address of the resident's host-service shared block (struct hostsvc_shared)."""
+        return self.request(self.P_HV_WINDOWS_HOSTSVC)
+
     def hv_map_xfer(self, base, win, win_size):
         """Map the HvXfer doorbell at `base` and the Aura-owned window
         `win`/`win_size` (16 KiB aligned, from the proxy heap). Returns 0 or a
@@ -1362,6 +1405,59 @@ class AuraProxy(Reloadable):
         return self.request(self.P_NVME_READ, nsid, lba, bfr)
     def nvme_flush(self, nsid):
         return self.request(self.P_NVME_FLUSH, nsid)
+    def nvme_read_blocks(self, nsid, lba, bfr, count):
+        return self.request(self.P_NVME_READ_BLOCKS, nsid, lba, bfr, count)
+    def nvme_write_blocks(self, nsid, lba, bfr, count):
+        return self.request(self.P_NVME_WRITE_BLOCKS, nsid, lba, bfr, count)
+    def nvme_zero_blocks(self, nsid, lba, count):
+        return self.request(self.P_NVME_ZERO_BLOCKS, nsid, lba, count)
+    def nvme_set_fence(self, guid_le_bytes):
+        lo, hi = int.from_bytes(guid_le_bytes[:8], "little"), int.from_bytes(guid_le_bytes[8:], "little")
+        return self.request(self.P_NVME_SET_FENCE, lo, hi)
+    def nvme_fence(self):
+        return self.request(self.P_NVME_FENCE, 0), self.request(self.P_NVME_FENCE, 1)
+    def xhci_ans_disk(self, idx, lba0, blocks, off=0):
+        return self.request(self.P_XHCI_ANS_DISK, idx, lba0, blocks, off)
+
+    def natdisk_reset(self):
+        return self.request(self.P_NATDISK_RESET)
+
+    def natdisk_add(self, first, count, ssd_byte=0, ram=0):
+        """A region of the native disk: 512-byte LBAs [first, first + count) at SSD byte ssd_byte
+        (inside the write fence) or in EL2 RAM at ram."""
+        return self.request(self.P_NATDISK_ADD, first, count, ssd_byte, ram)
+
+    def natdisk_enable(self, sectors, boot=True):
+        return self.request(self.P_NATDISK_ENABLE, sectors, 1 if boot else 0)
+
+    @staticmethod
+    def _fourcc(key):
+        return int.from_bytes(key.encode('ascii'), 'big') if isinstance(key, str) else key
+
+    def smc_open(self):
+        return self.request(self.P_SMC_OPEN)
+
+    def smc_read(self, key, size):
+        return self.request(self.P_SMC_READ, self._fourcc(key), size)
+
+    def smc_write32(self, key, value):
+        return self.request(self.P_SMC_WRITE32, self._fourcc(key), value)
+
+    def smc_key_info(self, key):
+        return self.request(self.P_SMC_KEY_INFO, self._fourcc(key))
+
+    def smc_key_by_index(self, index):
+        return self.request(self.P_SMC_KEY_BY_INDEX, index)
+
+    def smc_poll(self):
+        return self.request(self.P_SMC_POLL)
+
+    def wlan_enable(self, on=True, wifi=True, bt=True):
+        return self.request(self.P_WLAN_ENABLE, (1 if on else 0) | (0 if bt else 2) | (0 if wifi else 4))
+
+    def windows_native_launch(self, cfg_addr):
+        """aura launches Windows itself from the struct native_launch_cfg at cfg_addr (native_launch.c)."""
+        return self.request(self.P_WINDOWS_NATIVE_LAUNCH, cfg_addr)
 
     def mcc_get_carveouts(self):
         return self.request(self.P_MCC_GET_CARVEOUTS)

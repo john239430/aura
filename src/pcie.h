@@ -11,6 +11,7 @@ int pcie_prepare_fdt(void *dt);
 int pcie_handoff_fdt(void *dt);
 int pcie_init(void);
 int pcie_shutdown(void);
+bool pcie_is_initialized(void);
 /* T6050 apcie0 port 2 (pcie_t6050.c): 0 up, -1 stopped (sticky for this boot) */
 int pcie_t6050_init(void);
 /* Disable an untrained optional port's root port and DART in the handed-over tree */

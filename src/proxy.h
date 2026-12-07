@@ -160,6 +160,8 @@ typedef enum {
     P_HV_WINDOWS_N1_ACQUIRE = 0xc84,
     /* 0xc85 is P_HV_WINDOWS_EXIT_SNAPSHOT on the capture-kit branch. */
     P_HV_WINDOWS_ECPU_BOOT_STATE = 0xc86,
+    /* Address of the host-service shared block (src/hv/windows/hv_hostsvc.h). */
+    P_HV_WINDOWS_HOSTSVC = 0xc87,
 
     P_FB_INIT = 0xd00,
     P_FB_SHUTDOWN,
@@ -178,6 +180,23 @@ typedef enum {
     P_NVME_SHUTDOWN,
     P_NVME_READ,
     P_NVME_FLUSH,
+    P_NVME_READ_BLOCKS,  /* nsid, lba, buffer, count (<= 256) */
+    P_NVME_WRITE_BLOCKS, /* nsid, lba, buffer, count: fenced to one partition */
+    P_NVME_ZERO_BLOCKS,  /* nsid, lba, count: fenced */
+    P_NVME_SET_FENCE,    /* partition unique GUID, on-disk bytes as two u64 */
+    P_NVME_FENCE,        /* 0: first fenced LBA, 1: one past the last */
+    P_XHCI_ANS_DISK,     /* host disk index, first LBA, blocks (Windows builds) */
+    P_NATDISK_RESET,     /* native disk (hv_vnvme.c): forget every region */
+    P_NATDISK_ADD,       /* first 512-byte LBA, count, SSD byte address (or 0), EL2 RAM address (or 0) */
+    P_NATDISK_ENABLE,    /* total 512-byte sectors, flags (1: the boot disk): the NVMe controller appears at hv start */
+    P_SMC_OPEN,          /* open (or adopt / resume) the shared SMC session: 1 = up */
+    P_SMC_READ,          /* key (four-cc, big endian), size <= 8: the value, little endian in the low bytes */
+    P_SMC_WRITE32,       /* key, value */
+    P_SMC_KEY_INFO,      /* key: size << 32 | type four-cc (big endian); ~0 on error */
+    P_SMC_KEY_BY_INDEX,  /* index: the key four-cc (big endian); ~0 on error */
+    P_SMC_POLL,          /* service the SMC mailbox */
+    P_WLAN_ENABLE,       /* arg 1: bring the Wi-Fi/BT module up for Windows at hv start (hv_wlan.c) */
+    P_WINDOWS_NATIVE_LAUNCH, /* arg: struct native_launch_cfg *; aura launches Windows itself (native_launch.c) */
 
     P_MCC_GET_CARVEOUTS = 0x1000,
 

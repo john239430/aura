@@ -25,6 +25,8 @@
 #define NVME_SUSPEND_TIMEOUT  35000 /* macOS's, from its console */
 #define NVME_QUEUE_SIZE       64
 
+static DECLARE_SPINLOCK(nvme_io_lock);
+
 static u32 nvme_cmd_timeout_us = NVME_TIMEOUT;
 
 /* NVMe Base Specification 2.0, 3.1.4.1: CAP.MPSMIN, the smallest host memory page size. */
@@ -561,6 +563,16 @@ static void nvme_ans_drain(void)
 
 static bool nvme_ans_power_on(void)
 {
+    /*
+     * Stopped but still marked booted (an earlier start in this power cycle was never shut down, e.g. a launcher
+     * that stopped short): the firmware would not say HELLO to this start ("did not receive HELLO"). Power ANS off
+     * first so that it boots from scratch, as after a shutdown (BOOT_STATUS 0).
+     */
+    if (read32(nvme_base + NVME_BOOT_STATUS) == NVME_BOOT_STATUS_OK && !asc_cpu_running(nvme_asc)) {
+        printf("nvme: ANS stopped but still marked booted: powering it off before the start\n");
+        if (pcie_ans_power_off())
+            printf("nvme: couldn't power ANS off first\n");
+    }
     bool ok = !pcie_ans_power_on();
 
     if (!ok)
@@ -594,6 +606,11 @@ static bool nvme_exec_io_write(struct nvme_command *cmd, const char *what)
     printf("nvme: %s %s in %lu us\n", what, ok ? "done" : "FAILED",
            (unsigned long)ticks_to_usecs(get_ticks() - start));
     return ok;
+}
+
+bool nvme_is_live(void)
+{
+    return nvme_initialized;
 }
 
 bool nvme_io_failed(void)
@@ -734,6 +751,32 @@ bool nvme_init(void)
         goto out_ioq;
 
     if (nvme_type == NVME_T8132 && !nvme_secure_regs) {
+        /*
+         * A stage started from the host proxy (proxyclient/tools/chainload.py) gets no nvme.sart=:
+         * the variable only travels in an aura-to-aura chainload. The entries an earlier stage kept
+         * are still in the SART, which keeps them across ANS's power-off: power ANS on and read
+         * them back, instead of reading the ASC of a powered-off ANS (a synchronous external
+         * abort). Measured on J715 (windows-boot-air, 2026-12-05): 9 entries back, then
+         * "ANS started from off" and NVMe I/O, where the installed Stage 2 got no HELLO.
+         */
+        if (!nvme_sart_saved_cnt) {
+            if (pcie_ans_power_on()) {
+                printf("nvme: couldn't power ANS on\n");
+                goto out_asc;
+            }
+            sart_dev_t *s = sart_init("/arm-io/sart-ans");
+            if (s) {
+                nvme_sart_saved_cnt =
+                    sart_get_entries(s, nvme_sart_saved, ARRAY_SIZE(nvme_sart_saved));
+                sart_release(s);
+            }
+            printf("nvme: ANS powered on; %d SART entries read back\n", nvme_sart_saved_cnt);
+            for (int i = 0; i < nvme_sart_saved_cnt; i++)
+                printf("nvme:   [%d] index %u flags 0x%x paddr 0x%lx size 0x%lx\n", i,
+                       nvme_sart_saved[i].index, nvme_sart_saved[i].flags,
+                       (unsigned long)nvme_sart_saved[i].paddr,
+                       (unsigned long)nvme_sart_saved[i].size);
+        }
         /* ANS that an earlier owner powered off has nothing to read until its power is back. */
         if (nvme_sart_saved_cnt && pcie_ans_power_on()) {
             printf("nvme: couldn't power ANS back on\n");
@@ -1218,7 +1261,7 @@ bool nvme_set_sart_var(const char *val)
     return true;
 }
 
-bool nvme_flush(u32 nsid)
+static bool nvme_unlocked_flush(u32 nsid)
 {
     struct nvme_command cmd;
 
@@ -1249,7 +1292,7 @@ static bool nvme_submit_read(u32 nsid, u64 lba, void *buffer, u32 count, u64 prp
     return nvme_exec_command(&ioq, &cmd, NULL);
 }
 
-bool nvme_read_blocks(u32 nsid, u64 lba, void *buffer, u32 count)
+static bool nvme_unlocked_read_blocks(u32 nsid, u64 lba, void *buffer, u32 count)
 {
     if (nvme_reboot_required || !nvme_initialized || ioq.failed || !count ||
         count > NVME_MAX_READ_BLOCKS || ((u64)buffer & (SZ_4K - 1)) ||
@@ -1335,7 +1378,7 @@ bool nvme_dma_uncertain(void)
     return ioq.failed;
 }
 
-bool nvme_read(u32 nsid, u64 lba, void *buffer)
+static bool nvme_unlocked_read(u32 nsid, u64 lba, void *buffer)
 {
     return nvme_read_blocks(nsid, lba, buffer, 1);
 }
@@ -1566,3 +1609,160 @@ out_sart:
     return ret;
 }
 #endif /* SPTM_VIRT */
+
+/*
+ * Writes for an OS disk kept on the internal SSD (windows-boot-air): a Windows disk image that aura
+ * serves to the guest from one GPT partition. Every write is fenced to the LBAs of the partition
+ * whose unique GUID the host named in nvme_set_write_fence(); with no fence no write goes out.
+ */
+static u64 nvme_fence_lo, nvme_fence_hi; /* [lo, hi) in namespace 1; 0, 0 = no writes */
+static u8 *nvme_zero_buf;
+
+static const u8 gpt_type_ms_basic_data[16] = {0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44,
+                                              0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7};
+
+u64 nvme_write_fence_lo(void)
+{
+    return nvme_fence_lo;
+}
+
+u64 nvme_write_fence_hi(void)
+{
+    return nvme_fence_hi;
+}
+
+/* Fence writes to the Microsoft Basic Data partition with this unique GUID (on-disk byte order). */
+bool nvme_set_write_fence(const u8 guid[16])
+{
+    nvme_fence_lo = nvme_fence_hi = 0;
+    if (!nvme_initialized)
+        return false;
+    u8 *buf = memalign(SZ_16K, 5 * SZ_4K);
+    if (!buf)
+        return false;
+    bool ok = false;
+    if (!nvme_read_blocks(1, 1, buf, 5) || memcmp(buf, "EFI PART", 8))
+        goto out;
+    u64 ent_lba = *(u64 *)(buf + 72);
+    u32 n = *(u32 *)(buf + 80), size = *(u32 *)(buf + 84);
+    if (ent_lba != 2 || size != 128 || n > 128)
+        goto out;
+    for (u32 i = 0; i < n; i++) {
+        const u8 *e = buf + SZ_4K + i * size;
+        if (memcmp(e + 16, guid, 16))
+            continue;
+        u64 first = *(u64 *)(e + 32), last = *(u64 *)(e + 40);
+        if (memcmp(e, gpt_type_ms_basic_data, 16) || first < 6 || last < first)
+            break;
+        nvme_fence_lo = first;
+        nvme_fence_hi = last + 1;
+        ok = true;
+        printf("nvme: writes fenced to LBAs 0x%lx..0x%lx (GPT entry %u)\n", first, last, i);
+        break;
+    }
+out:
+    free(buf);
+    if (!ok)
+        printf("nvme: no Microsoft Basic Data partition with that GUID; writes stay off\n");
+    return ok;
+}
+
+static bool nvme_unlocked_write_blocks(u32 nsid, u64 lba, const void *buffer, u32 count)
+{
+    if (nvme_reboot_required || !nvme_initialized || ioq.failed || !count ||
+        count > NVME_MAX_READ_BLOCKS || ((u64)buffer & (SZ_4K - 1)) || nsid != 1 ||
+        lba < nvme_fence_lo || lba >= nvme_fence_hi || count > nvme_fence_hi - lba)
+        return false;
+    if (count > 2 && !nvme_prp_list)
+        nvme_prp_list = memalign(SZ_16K, SZ_4K);
+    if (count > 2 && !nvme_prp_list)
+        return false;
+
+    struct nvme_command cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = NVME_CMD_WRITE;
+    cmd.nsid = nsid;
+    cmd.prp1 = (u64)buffer;
+    if (count == 2)
+        cmd.prp2 = (u64)buffer + SZ_4K;
+    else if (count > 2) {
+        for (u32 i = 1; i < count; i++)
+            nvme_prp_list[i - 1] = (u64)buffer + (u64)i * SZ_4K;
+        cmd.prp2 = (u64)nvme_prp_list;
+    }
+    cmd.cdw10 = lba;
+    cmd.cdw11 = lba >> 32;
+    cmd.cdw12 = count - 1;
+    nvme_wrote = true;
+
+    nvme_cmd_timeout_us = NVME_WRITE_TIMEOUT;
+    bool ok = nvme_exec_command(&ioq, &cmd, NULL);
+    nvme_cmd_timeout_us = NVME_TIMEOUT;
+    if (!ok)
+        printf("nvme: %u-block write at LBA 0x%lx failed\n", count, lba);
+    return ok;
+}
+
+/* Zeros to `count` blocks from `lba`, from a buffer here: nothing crosses the host link. */
+static bool nvme_unlocked_zero_blocks(u32 nsid, u64 lba, u64 count)
+{
+    if (!nvme_zero_buf) {
+        nvme_zero_buf = memalign(SZ_16K, NVME_MAX_READ_BLOCKS * SZ_4K);
+        if (!nvme_zero_buf)
+            return false;
+        memset(nvme_zero_buf, 0, NVME_MAX_READ_BLOCKS * SZ_4K);
+    }
+    while (count) {
+        u32 n = count > NVME_MAX_READ_BLOCKS ? NVME_MAX_READ_BLOCKS : count;
+        if (!nvme_write_blocks(nsid, lba, nvme_zero_buf, n))
+            return false;
+        lba += n;
+        count -= n;
+    }
+    return true;
+}
+
+bool nvme_flush(u32 nsid)
+{
+    /* every caller -- the proxy, hv_xhci's SSD-backed disk, hv_vnvme -- shares one controller and queue */
+    spin_lock(&nvme_io_lock);
+    bool ok = nvme_unlocked_flush(nsid);
+    spin_unlock(&nvme_io_lock);
+    return ok;
+}
+
+bool nvme_read_blocks(u32 nsid, u64 lba, void *buffer, u32 count)
+{
+    /* every caller -- the proxy, hv_xhci's SSD-backed disk, hv_vnvme -- shares one controller and queue */
+    spin_lock(&nvme_io_lock);
+    bool ok = nvme_unlocked_read_blocks(nsid, lba, buffer, count);
+    spin_unlock(&nvme_io_lock);
+    return ok;
+}
+
+bool nvme_read(u32 nsid, u64 lba, void *buffer)
+{
+    /* every caller -- the proxy, hv_xhci's SSD-backed disk, hv_vnvme -- shares one controller and queue */
+    spin_lock(&nvme_io_lock);
+    bool ok = nvme_unlocked_read(nsid, lba, buffer);
+    spin_unlock(&nvme_io_lock);
+    return ok;
+}
+
+bool nvme_write_blocks(u32 nsid, u64 lba, const void *buffer, u32 count)
+{
+    /* every caller -- the proxy, hv_xhci's SSD-backed disk, hv_vnvme -- shares one controller and queue */
+    spin_lock(&nvme_io_lock);
+    bool ok = nvme_unlocked_write_blocks(nsid, lba, buffer, count);
+    spin_unlock(&nvme_io_lock);
+    return ok;
+}
+
+bool nvme_zero_blocks(u32 nsid, u64 lba, u64 count)
+{
+    /* every caller -- the proxy, hv_xhci's SSD-backed disk, hv_vnvme -- shares one controller and queue */
+    spin_lock(&nvme_io_lock);
+    bool ok = nvme_unlocked_zero_blocks(nsid, lba, count);
+    spin_unlock(&nvme_io_lock);
+    return ok;
+}

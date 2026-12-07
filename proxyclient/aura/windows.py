@@ -35,6 +35,7 @@ CONFIG_MTP = 0x0010
 CONFIG_CPUFREQ = 0x0020
 MTP_DISABLED_PROPERTY = "aura,windows-mtp-disabled"
 MTP_RESERVED_BASE = 0x10020000000
+MTP_RESERVED_BASE_T8132 = 0x10060000000
 MTP_RESERVED_SIZE = 0x200000
 MAX_IMAGE = 1024 * 1024 * 1024
 N1_PROPERTY = "aura,windows-n1-v1"
@@ -107,6 +108,69 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
         require(value & ECPU_BOOT_STATE and value & CONFIGURATION,
                 "resident lacks the explicit E-cluster boot state")
     return value & 0xffff
+
+
+def image_windows_partition(path):
+    """(byte offset, byte length) of the Windows volume (C:) inside a GPT disk image: its largest Microsoft
+    Basic Data partition. 512-byte sectors, as the image is presented to the guest."""
+    import uuid
+    basic = uuid.UUID("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
+    with open(path, "rb") as f:
+        f.seek(512)
+        h = f.read(512)
+        if h[:8] != b"EFI PART":
+            raise RuntimeError(f"{path}: no GPT")
+        ent_lba, n, esz = struct.unpack_from("<QII", h, 72)
+        f.seek(ent_lba * 512)
+        ents = f.read(n * esz)
+    best = None
+    for i in range(n):
+        e = ents[i * esz:(i + 1) * esz]
+        if uuid.UUID(bytes_le=e[:16]) != basic:
+            continue
+        first, last = struct.unpack_from("<QQ", e, 32)
+        if best is None or last - first > best[1] - best[0]:
+            best = (first, last)
+    if best is None:
+        raise RuntimeError(f"{path}: no Microsoft Basic Data partition")
+    return best[0] * 512, (best[1] - best[0] + 1) * 512
+
+
+def serve_disk0_from_ssd(proxy, guid_text, image_path, log=None):
+    """Serve the Windows volume (C:) of host disk 0 from the internal-SSD partition with this unique GUID, where
+    tools/ssd_copy_image.py put that volume's bytes (a real NTFS volume at the partition's start). The rest of
+    the disk -- GPT, EFI and MSR partitions -- stays on the Mac. On any failure everything stays on the Mac."""
+    import uuid
+
+    def say(line):
+        print(line, flush=True)
+        if log is not None and hasattr(log, "write"):
+            log.write(line + "\n")
+            log.flush()
+
+    try:
+        off, length = image_windows_partition(image_path)
+        if off % 65536 or length % 4096:
+            raise RuntimeError(f"C: at {off:#x}+{length:#x} is not 64 KiB / 4 KiB aligned")
+        if not proxy.nvme_init():
+            raise RuntimeError("nvme_init failed")
+        if not proxy.nvme_set_fence(uuid.UUID(guid_text).bytes_le):
+            raise RuntimeError(f"no Microsoft Basic Data partition with GUID {guid_text}")
+        lo, hi = proxy.nvme_fence()
+        if length // 4096 > hi - lo:
+            raise RuntimeError("C: is larger than the SSD partition")
+        if not proxy.xhci_ans_disk(0, lo, length // 4096, off):
+            raise RuntimeError("aura refused the range")
+        say(f"Windows disk 0: C: (bytes {off:#x}+{length:#x}) on internal-SSD partition {guid_text} "
+            f"from LBA {lo}; GPT/EFI/MSR stay on the Mac")
+    except Exception as exc:  # noqa: BLE001
+        # The image's C: on the Mac is a STALE copy (the live one is on the SSD since 2026-12-05 20:28): booting it
+        # would show an old Windows and fork its state. Stop instead; a fresh Air boot usually brings ANS up.
+        if os.environ.get("AURA_ALLOW_MAC_C") == "1":
+            say(f"Windows disk 0: internal SSD NOT used ({exc}); serving the image on the Mac (AURA_ALLOW_MAC_C=1)")
+            return
+        say(f"Windows disk 0: internal SSD NOT available ({exc}); NOT booting the stale copy on the Mac")
+        raise RuntimeError(f"internal SSD not available: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -307,7 +371,10 @@ def plan_profile(filename):
     require(compatibility != "t8132-experimental" or chip == 0x8132,
             "t8132-experimental compatibility requires chip 0x8132")
     usb = profile.get("usb", "disabled")
-    require(usb == "disabled", "USB handoff is not implemented; usb must be disabled")
+    require(usb in ("disabled", "j715-port2-host"), "unsupported USB policy")
+    # J715: the left-rear port (usb-drd1, hpm1) in USB2 host mode for the guest; the proxy keeps
+    # usb-drd0 (left-front). Mu publishes it as XHC1 (GSIV 989 -> AIC 1341, hv_aic_alias.c).
+    require(usb != "j715-port2-host" or chip == 0x8132, "j715-port2-host requires chip 0x8132")
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
     n1 = profile.get("n1", "disabled")
@@ -315,9 +382,11 @@ def plan_profile(filename):
     require(n1 == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
             "J813 N1 handoff requires chip 0x8142 and model Mac17,3")
     mtp = profile.get("mtp", "disabled")
-    require(mtp in ("disabled", "j813-v1"), "unsupported MTP handoff profile")
-    require(mtp == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
+    require(mtp in ("disabled", "j813-v1", "j715-v1"), "unsupported MTP handoff profile")
+    require(mtp != "j813-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-v1 MTP handoff requires chip 0x8142 and model Mac17,3")
+    require(mtp != "j715-v1" or chip == 0x8132,
+            "j715-v1 MTP handoff requires chip 0x8132 (J715)")
     cpufreq = profile.get("cpufreq", "disabled")
     require(cpufreq in ("disabled", "j813-manual-v1"), "unsupported CPU frequency policy")
     require(cpufreq == "disabled" or (chip == 0x8142 and model == "Mac17,3"),
@@ -363,7 +432,8 @@ def plan_profile(filename):
     if mtp != "disabled":
         # This reservation is owned by the device ABI, not an optional hint.
         require("aura-mtp-handoff" not in names, "aura-mtp-handoff is an automatic reservation")
-        reserved.append({"name": "aura-mtp-handoff", "base": MTP_RESERVED_BASE,
+        reserved.append({"name": "aura-mtp-handoff",
+                         "base": MTP_RESERVED_BASE_T8132 if chip == 0x8132 else MTP_RESERVED_BASE,
                          "size": MTP_RESERVED_SIZE})
     boot_args = profile.get("boot_args", "")
     require(isinstance(boot_args, str) and len(boot_args.encode("ascii")) <= 255 and "\0" not in boot_args,
@@ -576,6 +646,36 @@ class _GuardedHeapProxy:
         return self._proxy.heapblock_set_limit(limit)
 
 
+def host_service_from_env(log_file):
+    """Host services (hv/hostsvc.py): the control channel is always on; disks come from the environment.
+
+      AURA_DISK0=path[:rw|ro][,<N>g]   disk 0 (a new image needs a size, e.g. /x/win.img:128g)
+      AURA_DISK1=path[:ro|rw|cd]       disk 1 (read-only unless :rw; cd = present an ISO as a DVD-ROM drive)
+      AURA_CTL_DIR=dir                 control spool (default: <repo>/runs/ctl)
+
+    With no AURA_DISK0 the guest gets a 32 MiB RAM disk, as before."""
+    from .hv.hostsvc import HostDisk, HostService, parse_disk_spec
+
+    def log(message):
+        print(message, flush=True)
+        try:
+            log_file.write(message + "\n")
+            log_file.flush()
+        except (AttributeError, ValueError, OSError):
+            pass
+
+    disks = []
+    for index, var in enumerate(("AURA_DISK0", "AURA_DISK1")):
+        spec = os.environ.get(var)
+        if not spec:
+            disks.append(None)
+            continue
+        path, size, readonly, cdrom = parse_disk_spec(spec)
+        disks.append(HostDisk(path, size=size, readonly=readonly or (index == 1 and ":rw" not in spec), cdrom=cdrom))
+    ctl = os.environ.get("AURA_CTL_DIR") or str(Path(__file__).resolve().parents[4] / "runs" / "ctl")
+    return HostService(ctl, disks, log=log)
+
+
 class HardwareSession:
     """Transport boundary. Identity/capability methods are read-only."""
     def __init__(self, device, log):
@@ -688,6 +788,36 @@ class HardwareSession:
         self.hv.windows_serial = plan.serial
         self.hv.windows_serial_recorder = self.serial_capture
         self.hv.windows_xfer = plan.xfer is not None
+        self.hv.windows_hostsvc = host_service_from_env(self.iface.tty_log)
+        # Before init(): the MTP bring-up inside it builds the emulated xHCI, whose disks come from here.
+        self.hv.windows_hostsvc.configure(self.hv)
+        # Windows' disk on the internal SSD (windows-boot-air): AURA_DISK0_SSD_GUID names the GPT partition
+        # tools/ssd_copy_image.py copied the image into; EL2 then serves host disk 0 from it, and the image on
+        # the Mac is left as it was. Also before init(): hv_map_xhci() reads the range when it builds the disks.
+        # AURA_NATIVE_DISK_GUID: the whole boot disk on that SSD partition, as an NVMe drive (aura/natdisk.py,
+        # set up once by tools/natdisk_setup.py; Mu built with --with vnvme). If aura cannot take it, C: is still
+        # served from the same SSD partition over USB as before -- never the Mac image's stale copy of C:.
+        native_guid = os.environ.get("AURA_NATIVE_DISK_GUID")
+        if native_guid:
+            from .natdisk import serve_native_disk
+            if not serve_native_disk(self.proxy, utils, self.iface, native_guid, self.iface.tty_log,
+                                     self.hv.windows_hostsvc.disks[0].path):
+                serve_disk0_from_ssd(self.proxy, native_guid, self.hv.windows_hostsvc.disks[0].path,
+                                     self.iface.tty_log)
+        elif os.environ.get("AURA_DISK0_SSD_GUID"):
+            serve_disk0_from_ssd(self.proxy, os.environ["AURA_DISK0_SSD_GUID"],
+                                 self.hv.windows_hostsvc.disks[0].path, self.iface.tty_log)
+        # AURA_NATDISK_TEST_MB: a blank RAM disk behind the NVMe controller next to the usual boot disk
+        if os.environ.get("AURA_NATDISK_TEST_MB") and not native_guid:
+            from .natdisk import serve_test_disk
+            serve_test_disk(self.proxy, utils, int(os.environ["AURA_NATDISK_TEST_MB"]), self.iface.tty_log)
+        # AURA_WLAN=1: aura brings the Wi-Fi/BT module up for Windows' own drivers at hv start (hv_wlan.c);
+        # Mu's DSDT (NTASI_ENABLE_AURA_WLAN) publishes the two devices only if that worked.
+        # AURA_WLAN=1 both functions; =wifi Wi-Fi only; =bt Bluetooth only (the other stays unpublished)
+        wlan = os.environ.get("AURA_WLAN", "")
+        if wlan in ("1", "wifi", "bt"):
+            self.proxy.wlan_enable(True, wifi=wlan != "bt", bt=wlan != "wifi")
+            print(f"Wi-Fi/BT bring-up enabled for this launch (AURA_WLAN={wlan})", file=self.iface.tty_log, flush=True)
         self.hv.init()
         self.hv.set_logfile(self.iface.tty_log)
         prepare_n1_handoff(self.hv)
@@ -705,9 +835,29 @@ class HardwareSession:
             summary["engine"] = self.hv.xfer_dev.summary()
         return summary
 
+    def wall_clock_arg(self):
+        """aura.rtc=<seconds>@<counter>: this Mac's local wall-clock time (seconds since 1970, read
+        as if UTC) and the Air's physical counter at the same moment, for the firmware's RTC
+        (AppleSiliconPkg VirtualRealTimeClockLib), which otherwise has no date and leaves Windows on
+        its build date. Local time, because Windows reads the RTC as local time."""
+        import time
+        from .sysreg import CNTPCT_EL0
+        before = time.time()
+        ticks = self.hv.u.mrs(CNTPCT_EL0)
+        now = (before + time.time()) / 2
+        if os.environ.get("AURA_RTC_UTC") == "1":
+            # Windows set to RealTimeIsUniversal = 1 (session 106 on): UTC, as aura's own PMU-RTC clock is
+            return f"aura.rtc={int(now)}@{ticks:x}"
+        local = int(now + time.localtime(now).tm_gmtoff)
+        return f"aura.rtc={local}@{ticks:x}"
+
     def load(self, plan):
+        clock = self.wall_clock_arg()
         if plan.boot_args:
-            self.hv.set_bootargs(plan.boot_args)
+            self.hv.set_bootargs(f"{plan.boot_args} {clock}")
+        else:
+            self.hv.tba.cmdline = clock  # set_bootargs would also change video.display
+        print(f"Wall clock for the firmware: {clock}")
         self.hv.load_raw(plan.image, plan.entry_offset)
         require(self.hv.guest_base % 0x10000 == 0, "Mu payload base is not 64-KiB aligned")
         cpufreq = {"profile": plan.cpufreq, "automatic_policy": False}
@@ -732,6 +882,8 @@ class HardwareSession:
                 self.serial_capture.close()
             if self.hv is not None and self.hv.xfer_dev is not None:
                 self.hv.xfer_dev.close()  # abandons open PUTs (their .part files stay)
+            if self.hv is not None and self.hv.windows_hostsvc is not None:
+                self.hv.windows_hostsvc.close()
         finally:
             self.iface.dev.close()
 
@@ -802,6 +954,14 @@ def launch_profile(filename, device, output, session_factory=HardwareSession, gu
                 cdc_recorder.check()
             require(result in (None, 0, 1, 2), "Windows guest returned an error")
             report["guest_exit_status"] = result
+            if result in (1, 2):
+                # Windows shut down or restarted (it flushed the disk first): power ANS off cleanly now. Left live,
+                # a later soft restart finds it with BOOT_STATUS still "booted" and it never answers again
+                # (no RTKit HELLO) until a cold power-on (2026-12-06).
+                try:
+                    report["ans_shutdown"] = bool(session.proxy.nvme_shutdown())
+                except Exception as exc:  # noqa: BLE001
+                    report["ans_shutdown"] = repr(exc)
             report["result"] = {1: "guest-powered-off-unqualified",
                                 2: "guest-reset-requested-unqualified"}.get(
                                     result, "guest-returned-unqualified")

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-import io, sys, traceback, struct, array, bisect, os, plistlib, signal, runpy
+import io, sys, traceback, struct, array, bisect, os, plistlib, signal, runpy, contextlib
 from construct import *
 
 from ..asm import ARMAsm
@@ -117,6 +117,7 @@ class HV(Reloadable):
         self.windows_serial = "disabled"
         self.windows_serial_recorder = None
         self.windows_xfer = False
+        self.windows_hostsvc = None  # hv/hostsvc.py HostService: disk backing + screenshots/typing
         self.xfer_dev = None
         self.xfer_transport = None
         self.xfer_info = None
@@ -981,6 +982,14 @@ class HV(Reloadable):
 
     def handle_exception(self, reason, code, info):
         if self.windows:
+            svc = self.windows_hostsvc
+            if (svc is not None and reason == START.HV and code == HV_EVENT.USER_INTERRUPT
+                    and not self._sigint_pending):
+                # A byte on the proxy port woke EL2: the host-service control channel, not Ctrl-C.
+                with svc.lock:
+                    svc.on_interrupt(self, info)
+                    self.p.exit(EXC_RET.HANDLED)
+                return
             self._abort_windows_guest(reason, code, info)
             return
         self.exc_info = info
@@ -1274,6 +1283,14 @@ class HV(Reloadable):
         xinfo.result = result
         self.iface.writemem(ctx.data, XferExcInfo.build(xinfo))
         self.p.exit(EXC_RET.HANDLED)
+
+    def handle_hostsvc(self, reason, code, info):
+        """One HV_HOSTSVC event per disk request (the handle_xfer pattern); see hv/hostsvc.py."""
+        svc = self.windows_hostsvc
+        with (svc.lock if svc is not None else contextlib.nullcontext()):
+            if svc is not None:
+                svc.on_disk_event(self, info)  # writes the status back itself, even for a failed request
+            self.p.exit(EXC_RET.HANDLED)
 
     def skip(self):
         self.ctx.elr += 4
@@ -1577,7 +1594,7 @@ class HV(Reloadable):
                                          ecpu_boot_state=self.windows_ecpu_boot_state)
             if self.windows_mtp != "disabled":
                 guard = self.windows_memory_guard
-                if not guard or not any(r["base"] == MTP_RESERVED_BASE and
+                if not guard or not any(r.get("name") == "aura-mtp-handoff" and
                                         r["size"] == MTP_RESERVED_SIZE
                                         for r in guard["reservations"]):
                     raise ValueError("MTP requires its complete guarded physical reservation")
@@ -1608,7 +1625,7 @@ class HV(Reloadable):
                     flags |= CONFIG_SERIAL_CAPTURE
                 elif self.windows_serial == "cdc":
                     flags |= CONFIG_SERIAL_CDC
-                if self.windows_mtp == "j813-v1":
+                if self.windows_mtp in ("j813-v1", "j715-v1"):
                     flags |= CONFIG_MTP
                 if self.windows_cpufreq == "j813-manual-v1":
                     flags |= CONFIG_CPUFREQ
@@ -1633,19 +1650,32 @@ class HV(Reloadable):
                 self.p.iodev_set_usage(iodev, 0)
 
         print("Initializing hypervisor over iodev %s" % self.iodev)
+        # A hang inside hv_init (2026-12-06 session 106: PCIe re-init under a live ANS) would otherwise
+        # wedge the Air until someone holds its power button: the hardware watchdog resets it instead.
+        # It is disarmed as soon as hv_init answers; it never runs into the guest.
+        wdt_armed = False
+        if self.windows:
+            try:
+                wdt_armed = self.p.wdt_arm(90) == 0
+                print(f"hardware watchdog armed for hv_init (90 s): {wdt_armed}")
+            except Exception as exc:  # noqa: BLE001 -- older aura without P_WDT_ARM
+                print(f"hardware watchdog not armed: {exc!r}")
         if self.windows and self.windows_mtp != "disabled":
             self.windows_mtp_attempted = True
             previous_timeout = self.iface.dev.timeout
-            self.iface.dev.timeout = max(previous_timeout or 0, 12)
+            self.iface.dev.timeout = max(previous_timeout or 0, 120)  # DEV: long MTP read-capture window
             try:
                 result = self.p.hv_init()
             finally:
                 self.iface.dev.timeout = previous_timeout
         else:
             result = self.p.hv_init()
+        if wdt_armed:
+            self.p.wdt_disable()
+            print("hardware watchdog disarmed after hv_init")
         if self.windows and result != 0:
             raise RuntimeError(f"Windows hypervisor initialization failed: {result}")
-        if self.windows and self.windows_mtp == "j813-v1":
+        if self.windows and self.windows_mtp in ("j813-v1", "j715-v1"):
             # The producer returns success only after preparation and initial
             # stage-2 mapping. Its final remap is also required before entry.
             self.windows_mtp_ready = True
@@ -1666,6 +1696,8 @@ class HV(Reloadable):
         # Always registered: an HV_XFER event with no handler would leave the
         # resident inside uartproxy_run() waiting for an exit that never comes.
         self.iface.set_handler(START.HV, HV_EVENT.XFER, self.handle_xfer)
+        # Same reasoning: HV_HOSTSVC is raised by the xHCI disks and must always be answered.
+        self.iface.set_handler(START.HV, HV_EVENT.HOSTSVC, self.handle_hostsvc)
         self.iface.set_event_handler(EVENT.MMIOTRACE, self.handle_mmiotrace)
         self.iface.set_event_handler(EVENT.IRQTRACE, self.handle_irqtrace)
         if self.windows and self.windows_serial == "capture":
@@ -1882,11 +1914,14 @@ class HV(Reloadable):
 
     def _disable_windows_usb(self):
         import re
-        if self.windows_usb != "disabled":
-            raise ValueError("Windows USB handoff is not implemented")
+        if self.windows_usb not in ("disabled", "j715-port2-host"):
+            raise ValueError("unsupported Windows USB policy")
+        # j715-port2-host: the left-rear port (usb-drd1, dart-usb1) stays for the guest; the proxy's
+        # left-front port (usb-drd0, dart-usb0) goes, as every port does under "disabled".
+        keep = {"usb-drd1", "dart-usb1"} if self.windows_usb == "j715-port2-host" else set()
         removed = set()
         for node in list(self.adt["/arm-io"]):
-            if re.fullmatch(r"(?:usb-drd|dart-usb)\d+", node.name):
+            if re.fullmatch(r"(?:usb-drd|dart-usb)\d+", node.name) and node.name not in keep:
                 path = "/arm-io/" + node.name
                 del self.adt[path]
                 removed.add(path)
@@ -1927,12 +1962,169 @@ class HV(Reloadable):
         for key in ("stdout-path", "stdin-path", "linux,stdout-path"):
             if key in chosen._properties and removed_reference(chosen._properties[key]):
                 del chosen._properties[key]
-        marker = "aura,windows-usb-disabled"
+        # Mu's AcpiPlatformDxe reads these: J813's DSDT withholds its xHCIs on the first, the generic
+        # board DSDT (J715) publishes XHC1 on the second.
+        marker = "aura,windows-usb-port2" if keep else "aura,windows-usb-disabled"
         chosen._properties[marker] = 1
         chosen._types[marker] = (Int32ul, False)
         self.windows_usb_removed = sorted(removed) + ["/aliases/" + key for key in sorted(aliases_removed)]
         for path in self.windows_usb_removed:
             print(f"Windows USB disabled: removed {path}")
+
+    def _t8132_cpu_clocks(self):
+        """T8132 (M4): raise both CPU clusters before Windows runs. Nothing else sets them: aura's
+        cpufreq tables stop short of T8132 and Windows has no Apple DVFS driver, so the guest ran
+        at what iBoot handed over -- E cluster P1 (900 MHz of 2892), P cluster P4 (1800 MHz of
+        4464), about a third of the chip.
+
+        The request is T8122's (CLUSTER_PSTATE at cluster base + 0x20020: DESIRED1 bits 4:0, SET
+        bit 25, BUSY bit 31; state N is entry N-1 of the PMGR voltage-states1/5-sram ladder).
+        Measured on J715 from the proxy, 2026-12-05, with a 1-cycle countdown loop on the boot
+        CPU (a P core): P4 1784, P8 2823, P12 3561, P16 3907, P20 4377 MHz. The P cluster is held
+        at P18 (4104 MHz), the fastest state at the 1060 mV that P14-P18 share: P19/P20 (4416/4464)
+        need 1125 mV, look like few-core boost states, the Air has no fan and Windows does not drive
+        the clocks yet (CPPC, hv_cppc.c). AURA_T8132_PSTATES="E,P" overrides (e.g. "8,20")."""
+        import os
+        import time
+        e_state, p_state = 8, 20  # the governor (hv_cppc.c) holds these 90 s, then scales by load
+        if os.environ.get("AURA_T8132_PSTATES"):
+            e_state, p_state = (int(x) for x in os.environ["AURA_T8132_PSTATES"].split(","))
+        pmgr = self.adt["/arm-io/pmgr"]._properties
+        for name, base, state, prop in (("E", 0x210E00000, e_state, "voltage-states1-sram"),
+                                        ("P", 0x211E00000, p_state, "voltage-states5-sram")):
+            ladder = [v // 1000 for v in list(pmgr[prop])[0::2]]
+            if not 1 <= state <= len(ladder):
+                print(f"Windows CPU: {name} cluster P{state} is outside its {len(ladder)}-state ladder; left alone")
+                continue
+            reg = base + 0x20020
+            old = self.p.read64(reg)
+            self.p.write64(reg, (old & ~0x1F) | (1 << 25) | state)
+            for _ in range(200):
+                if not (self.p.read64(reg) >> 31) & 1:
+                    break
+                time.sleep(0.001)
+            new = self.p.read64(reg)
+            print(f"Windows CPU: {name} cluster P{old & 0x1F} ({ladder[(old & 0x1F) - 1]} MHz) -> "
+                  f"P{new & 0x1F} ({ladder[(new & 0x1F) - 1]} MHz){' BUSY' if (new >> 31) & 1 else ''}")
+
+    def _j715_hpm1_replug(self):
+        """Reset hpm1 (the left-rear port's Type-C controller, SPMI nub-spmi-a0 0x0a) so it drops
+        and re-establishes the connection, as a physical replug does.
+
+        The USB2 path of this port runs through an external eUSB2 repeater that the Type-C
+        controller resets on every CC reconnect, and the SoC's eUSB2 PHY only works with it when
+        the PHY's power-on follows such a repeater reset. m1n1's device-mode bring-up of this port
+        (it serves the proxy on every USB port at boot) powers the PHY on without one, so the
+        repeater is out of step: a device is seen at full speed, then drops off in the
+        high-speed port reset and is never seen again, with USB2PHY_SIG bit 24 (host
+        disconnect) latched -- session 85 under Windows, and reproduced from the proxy. A PHY
+        power-cycle alone does not recover it; a reconnect (physical, or this reset) followed by
+        the PHY's power-on in host mode does, and Mu's DWC3 core init and Windows' HCRST after it
+        keep it (tools/usb_port2_reset_test.py --gaid-at-handoff, 2026-12-05: enabled at high
+        speed). After Gaid the controller's SPMI interface sleeps until woken, and it comes back
+        in power state 7, so S0 is set again (SSPS 0) for it to source VBUS.
+
+        Returns the controller's STATUS (bit 0 plug present, bit 5 source, bit 6 DFP)."""
+        import time
+        from ..hw.spmi import SPMI
+        spmi = SPMI(self.u, "/arm-io/nub-spmi-a0")
+        addr = 0x0A
+
+        def select(reg):
+            for _ in range(2):
+                spmi.write_zero(addr, reg)
+                for _ in range(200):
+                    v = spmi.read_ext(addr, 0x00, 1)[0]
+                    if v == reg:
+                        return
+                    if v != (reg | 0x80):
+                        break
+                    time.sleep(0.001)
+                spmi.wakeup(addr)
+                time.sleep(0.02)
+            raise RuntimeError(f"hpm1: cannot select register 0x{reg:02x}")
+
+        def read(reg, n):
+            select(reg)
+            return bytes(spmi.read_ext(addr, 0x20, n))
+
+        def write(reg, data):
+            select(reg)
+            spmi.write_ext(addr, 0x20, bytes(data))
+
+        write(0x08, b"Gaid")                       # CMD1: reset the controller
+        time.sleep(0.5)
+        end = time.time() + 10
+        while time.time() < end:
+            try:
+                if read(0x03, 4) == b"APP ":
+                    break
+            except Exception:  # noqa: BLE001 -- still booting
+                pass
+            time.sleep(0.1)
+        if read(0x20, 1)[0] != 0:                  # POWER_STATE: back to S0
+            write(0x09, b"\0")
+            write(0x08, b"SSPS")
+            end = time.time() + 2
+            while time.time() < end and read(0x08, 4) != b"\0\0\0\0":
+                time.sleep(0.01)
+        st, end = 0, time.time() + 3
+        while time.time() < end:
+            st = int.from_bytes(read(0x1A, 4), "little")
+            if (st & 1) and (st & (1 << 5)) and (st & (1 << 6)):
+                break
+            time.sleep(0.1)
+        return st
+
+    def _windows_usb_port2_host(self):
+        """J715: hand the left-rear Type-C port (hpm1, atc-phy1, usb-drd1) to the guest for USB2 host mode.
+
+        m1n1 brought both ports up as USB devices for the proxy; the proxy runs on usb-drd0 and no
+        longer polls usb-drd1 (its iodev was just disabled). The port controller is a DRP already in
+        S0: with a device attached it sources VBUS and takes the host (DFP) data role on its own.
+
+        The state handed over is the one Mu's AppleUsbTypeCBringupDxe takes over (Asahi's lifecycle,
+        AtcPhyReleaseDwc3AfterDart): the USB2 PHY selected for host and powered off, the pipe
+        handler's PIPE on DUMMY, and the DWC3 held in reset and clamped. AppleDartIoMmuDxe then
+        programs both DART instances, the bring-up driver releases the DWC3, powers the PHY on, runs
+        the DWC3 core init in host mode and registers the xHCI; Windows gets it as XHC1. (Releasing
+        the DWC3 here, as the first try did, makes Mu refuse the port and put it back in reset.)
+        Proven from the proxy on 2026-12-05 (tools/usb_port2_probe.py --host: a USB drive on the
+        left-rear port showed as connected on the xHCI's USB2 root port).
+        """
+        import time
+        phy = self.adt["/arm-io/atc-phy1"].get_reg(0)[0]
+        pipe = self.adt["/arm-io/usb-drd1"].get_reg(3)[0]
+        for path in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"):
+            self.p.pmgr_adt_power_enable(path)
+        # DWC3 into reset and clamped first (AON_GEN: RESET_N clear, FORCE_CLAMP_EN set).
+        self.p.clear32(pipe + 0x1C, 1 << 0)
+        self.p.set32(pipe + 0x1C, 1 << 4)
+        # PIPE: dummy (no USB3 PHY yet).
+        self.p.write32(pipe + 0x0C, 0x22)
+        # USB2 PHY: host role selected, then powered off (Asahi atcphy_usb2_power_off).
+        self.p.write32(phy + 0x00, 4)                  # USBCTL: ISOLATION
+        self.p.set32(phy + 0x04, 1 << 3)               # CTL: SIDDQ
+        time.sleep(0.0001)
+        self.p.set32(phy + 0x04, 1 << 0)               # RESET
+        self.p.set32(phy + 0x04, 1 << 1)               # PORT_RESET
+        self.p.clear32(phy + 0x04, 1 << 2)             # APB_RESET_N
+        self.p.set32(phy + 0x1C, (1 << 29) | (1 << 30))   # MISCTUNE: APB and REF clock gates off
+        sig = self.p.read32(phy + 0x08)
+        self.p.write32(phy + 0x08, (sig & ~0x700F) | (7 << 12))   # SIG: host, VBUS overrides off
+        # With the PHY off: reset the port's eUSB2 repeater (hpm1 reconnect), so Mu's power-on is
+        # the first one after it. See _j715_hpm1_replug.
+        try:
+            st = self._j715_hpm1_replug()
+            print(f"Windows USB: hpm1 reset for the eUSB2 repeater; STATUS 0x{st:08x} (plug {st & 1}, "
+                  f"source {(st >> 5) & 1}, DFP {(st >> 6) & 1})")
+        except Exception as exc:  # noqa: BLE001 -- a failed reset must not stop the boot
+            print(f"Windows USB: hpm1 reset FAILED ({exc!r}); high-speed resets on the left-rear port "
+                  f"will drop devices until a replug")
+        print(f"Windows USB: left-rear port handed over for USB2 host (USB2PHY usbctl "
+              f"0x{self.p.read32(phy):08x} ctl 0x{self.p.read32(phy + 0x04):08x} sig "
+              f"0x{self.p.read32(phy + 0x08):08x}; pipe mux 0x{self.p.read32(pipe + 0x0C):08x} "
+              f"aon 0x{self.p.read32(pipe + 0x1C):08x}: DWC3 in reset+clamp for Mu)")
 
     def setup_adt(self):
         if self.windows:
@@ -1965,10 +2157,11 @@ class HV(Reloadable):
             if unified is not None:
                 chosen._properties[UNIFIED_DISPLAY_PROPERTY] = unified
                 chosen._types[UNIFIED_DISPLAY_PROPERTY] = (Bytes(4), False)
-            if self.windows_mtp not in ("disabled", "j813-v1") or (
+            if self.windows_mtp not in ("disabled", "j813-v1", "j715-v1") or (
                     self.windows_mtp == "j813-v1" and
-                    (chosen.chip_id != 0x8142 or self.adt.model != "Mac17,3")):
-                raise ValueError("MTP handoff requires the explicit J813 profile")
+                    (chosen.chip_id != 0x8142 or self.adt.model != "Mac17,3")) or (
+                    self.windows_mtp == "j715-v1" and chosen.chip_id != 0x8132):
+                raise ValueError("MTP handoff requires an explicit J813 or J715 profile")
             chosen._properties[MTP_DISABLED_PROPERTY] = 1
             chosen._types[MTP_DISABLED_PROPERTY] = (Int32ul, False)
             if self.windows_n1 in ("j813-v1", "j813-acquire-v1"):
@@ -2161,6 +2354,16 @@ class HV(Reloadable):
         self.add_tracer(irange(self.ram_base, self.u.ba.phys_base - self.ram_base), "RAM-LOW", TraceMode.OFF)
         self.add_tracer(irange(phys_base, self.u.ba.mem_size_actual - phys_base + self.ram_base), "RAM-HIGH", TraceMode.OFF)
         self.unmap_carveouts()
+        # Opt-in (AURA_GPU_IDENTITY="base:size,..."): identity-map the GPU's iBoot regions above
+        # mem_size_actual (PPL handoff, shared L2, page tables, TTBAT) so a Windows GPU driver can
+        # publish its UAT handoff there. They are outside the guest's UEFI memory map, so Windows
+        # never uses them as RAM. Unset, nothing changes.
+        gpu_identity = os.environ.get("AURA_GPU_IDENTITY")
+        if self.windows and gpu_identity:
+            for spec in gpu_identity.split(","):
+                base, size = (int(x, 0) for x in spec.split(":"))
+                print(f"Mapping GPU region for the guest (identity): [{base:#x}..{base + size - 1:#x}]")
+                self.add_tracer(irange(base, size), "GPU-IDENTITY", TraceMode.OFF)
 
         print(f"Loading kernel image (0x{len(image):x} bytes)...")
         if self.windows:
@@ -2366,6 +2569,12 @@ class HV(Reloadable):
                 print(f" - {iodev!s}")
                 self.p.iodev_set_usage(iodev, 0)
 
+        if self.windows and self.windows_usb == "j715-port2-host":
+            self._windows_usb_port2_host()
+
+        if self.windows and self.adt["/chosen"].chip_id == 0x8132:
+            self._t8132_cpu_clocks()
+
         print("Doing essential MMIO remaps...")
         if not self.windows:
             self.map_essential()
@@ -2404,6 +2613,7 @@ class HV(Reloadable):
             restore = (self.iface.dev.timeout, signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGQUIT))
         try:
             self.iface.dev.timeout = None
+            self.iface.hv_reopen = True  # survive USB re-enumeration during the guest run
             self.default_sigint = signal.signal(signal.SIGINT, self._handle_sigint)
             set_sigquit_stackdump_handler()
             if self.wdt_cpu is not None:
@@ -2416,11 +2626,14 @@ class HV(Reloadable):
                     break
             self.started_cpus[cpu_node.cpu_id] = (getattr(cpu_node, "die_id", 0), cpu_node.cluster_id, cpu_node.cpu_id)
             self.sysreg[cpu_node.cpu_id] = {}
+            if self.windows and self.windows_hostsvc is not None:
+                self.windows_hostsvc.start(self)  # control channel (disks were configured in prepare())
             result = self.p.hv_start(self.entry, self.guest_base + self.bootargs_off)
             if self.windows and self.windows_abort_reason is not None:
                 raise RuntimeError(f"Windows guest aborted: {self.windows_abort_reason}")
             return result
         finally:
+            self.iface.hv_reopen = False
             if restore is not None:
                 self.started = False
                 self.iface.dev.timeout = restore[0]

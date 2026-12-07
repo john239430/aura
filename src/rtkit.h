@@ -80,6 +80,10 @@ bool rtkit_set_buffer_pool(rtkit_dev_t *rtk, u64 base, size_t size);
 bool rtkit_set_early_ap_power(rtkit_dev_t *rtk, bool enable);
 /* Single ASC owner; returns handled count, or a latched failure. Never waits. */
 int rtkit_service_quiet(rtkit_dev_t *rtk, int max_msgs);
+/* Debug: print every non-empty line the coprocessor has written to its syslog buffer. */
+void rtkit_dump_syslog(rtkit_dev_t *rtk, const char *why);
+/* Debug: hex-dump the start of the coprocessor's binary oslog buffer (decode offline against its firmware). */
+void rtkit_dump_oslog(rtkit_dev_t *rtk, const char *why, u32 bytes);
 /* Sole owner, after service returns; copies metadata only, never reads MMIO. */
 bool rtkit_get_first_rejection(const rtkit_dev_t *rtk, struct rtkit_rejection *out);
 bool rtkit_get_notification_counts(const rtkit_dev_t *rtk, struct rtkit_notification_counts *out);

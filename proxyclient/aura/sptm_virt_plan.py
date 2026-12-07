@@ -778,6 +778,27 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
     else:
         notes.append("WARNING: no /chosen/boot-command in the tree")
 
+    # /chosen/random-seed: this SPTM build panics on it ("%s: random-seed (%p) size mismatch (%d)
+    # or NULL", confirmed from the SPTM binary's own strings) unless the property is present and
+    # EXACTLY 64 bytes -- `mov w1, #0x40` (64) immediately precedes the property lookup that
+    # checks it. A real boot's iBoot on this chip hands XNU 256 bytes of seed; aura's chainload
+    # ADT carries that same 256-byte value through unchanged, so SPTM parks via wfe within about
+    # a millisecond of being entered -- found via PC sampling, a guest pc stuck oscillating
+    # between two adjacent instructions, then aura's own WFE park-report decoded the panic string
+    # straight out of guest memory. Using fewer bytes of already-good entropy is not a weaker
+    # seed; truncate rather than regenerate so whatever the real 64 bytes would have contained is
+    # exactly what SPTM still gets.
+    for prop in chosen.props:
+        if prop[0] == "random-seed":
+            had = len(prop[1])
+            if had != 64:
+                prop[1] = (prop[1] + bytes(64))[:64]
+                notes.append(f"/chosen/random-seed {had} -> 64 bytes (SPTM requires exactly 64; "
+                             "panics on any other size or NULL)")
+            break
+    else:
+        notes.append("WARNING: no /chosen/random-seed in the tree; SPTM requires exactly 64 bytes")
+
     # /chosen/hibernation: SPTM sptm_hibentry (hib_get_key) REQUIRES this node at cold boot.
     # key-sptm-ctrr(48) + key-xnu-ctrr(48) are required present+non-zero (SPTM/XNU CTRR-image HMAC
     # keys); key-exclave(32)/key-exclave-entropy(32) are optional (exclaves skipped) but included

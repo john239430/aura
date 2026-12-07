@@ -478,6 +478,10 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                     value_ic_enabler |= BIT(i);
                     irq_num = (32 * reg_num) + i;
 
+                    if (irq_num >= 980 && irq_num <= 1000)
+                        printf("HV vGIC: guest enabled SPI %u (owned=%d)\n", irq_num,
+                               (int)hv_aic_alias_is_owned(irq_num));
+
                     /*
                      * Only for a line m1n1 actually owns.  The alias helpers
                      * are identity on a miss, so unmasking unconditionally
@@ -2087,6 +2091,14 @@ void hv_vgic3_set_igrpen1(u64 reg)
 u64 hv_vgic3_get_igrpen1(void)
 {
     return igrpen1[smp_id()];
+}
+
+/* Whether the guest has set INTID's bit in GICD_ISENABLER (and not cleared it since). */
+bool hv_vgic3_spi_enabled(u32 intid)
+{
+    if (!distributor || intid >= 1024)
+        return false;
+    return distributor->gicd_interrupt_set_enable_regs[intid / 32] & BIT(intid % 32);
 }
 
 #endif

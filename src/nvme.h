@@ -23,6 +23,8 @@ bool nvme_set_sart_var(const char *val);
 bool nvme_flush(u32 nsid);
 /* A command of this session failed or timed out: later ones fail until a restart. */
 bool nvme_io_failed(void);
+/* ANS is running for this aura (nvme_init() succeeded, not shut down) */
+bool nvme_is_live(void);
 /* True once an I/O queue command was lost: callers keep their read buffers. */
 bool nvme_dma_uncertain(void);
 bool nvme_read(u32 nsid, u64 lba, void *buffer);
@@ -30,5 +32,11 @@ bool nvme_read(u32 nsid, u64 lba, void *buffer);
 bool nvme_read_blocks(u32 nsid, u64 lba, void *buffer, u32 count);
 /* One 4 KiB block from a 4 KiB aligned buffer: only the aura-try marker is written (trial.rs) */
 bool nvme_write(u32 nsid, u64 lba, const void *buffer);
+/* An OS disk on the internal SSD: writes fenced to one Microsoft Basic Data partition. */
+bool nvme_set_write_fence(const u8 guid[16]);
+u64 nvme_write_fence_lo(void);
+u64 nvme_write_fence_hi(void);
+bool nvme_write_blocks(u32 nsid, u64 lba, const void *buffer, u32 count);
+bool nvme_zero_blocks(u32 nsid, u64 lba, u64 count);
 
 #endif

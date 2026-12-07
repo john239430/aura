@@ -159,7 +159,11 @@ static int boot_storage_files(const char *uuid, char *const names[3], struct ker
     struct kernel_header *prepared = boot_prepare_image(files[0], sizes[0]);
     if (!prepared)
         goto out;
+#if defined(SPTM_VIRT) || defined(NO_KBOOT)
+    panic("boot_storage: Linux initrd handoff is gated out of SPTM_VIRT builds\n");
+#else
     kboot_set_initrd(files[2], sizes[2]);
+#endif
     *kernel = prepared;
     *fdt = files[1];
     files[1] = files[2] = NULL;
@@ -201,8 +205,12 @@ static bool boot_storage_trial(const char *uuid, struct kernel_header **kernel, 
         printf("boot: aura-try files failed; booting the configured files\n");
         goto none;
     }
+#if defined(SPTM_VIRT) || defined(NO_KBOOT)
+    printf("boot: aura-try trial recording is gated out of SPTM_VIRT builds\n");
+#else
     if (kboot_set_chosen("aurora,trial", trial) < 0)
         printf("boot: could not record the trial in chosen\n");
+#endif
     free(trial);
     return true;
 

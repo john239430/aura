@@ -47,6 +47,26 @@ AMCC = (0x9ACC21AC, 0x8B0C016C, 0xF0FFFD8D, 0xF94529AD, 0xF0FFFD8F, 0xF9452DEF, 
         0x3700020C, 0xF940314C, 0x9AC8218C, 0xF950314A, 0x9AC82148, 0x8B080168, 0xF0FFFD8A,
         0xF945314A, 0xF0FFFD8B, 0xF945356B, 0x8B090189, 0xEB0A013F, 0x54004A01, 0xCA08016C,
         0xF140059F, 0x540049A2)
+# Same check, a build (confirmed: this session's sptm.t8132) whose two compared globals are loaded
+# by a pc-relative LDR (literal) rather than ADRP+LDR[reg,#off], so AMCC above never matches it: the
+# literal-load encoding puts the two loads 2 words apart instead of adjacent, which AMCC's fixed
+# word spacing can't absorb even with PC-relative immediates masked. Found by locating this SPTM's
+# own "AMCC [%p-%p] and ACC [%p-%p] CTRR-C/D regions don't match" panic strings and walking back to
+# their only caller. Same shape otherwise: cmp/b.ne (exact match) then eor/cmp/b.hs (bounds), once
+# for CTRR-C and once for CTRR-D.
+AMCC_LIT = (0xEB0D01DF, 0x54004161, 0xCA0C01F0, 0xF140061F, 0x54004102, 0x9000012C, 0x3974618C,
+            0x3700020C, 0xF940314C, 0x9AC8218C, 0xF950314A, 0x9AC82148, 0x8B080168, 0xD503201F,
+            0x58DF574A, 0xD503201F, 0x58DF574B, 0x8B090189, 0xEB0A013F, 0x54004C21, 0xCA08016C,
+            0xF140059F, 0x54004BC2)
+# AMCC's own stash offset sits inside its matched window (word a+3); AMCC_LIT's build doesn't keep
+# it there -- that word is a `cmp #0x1000` immediate, not a load. The same table (consecutive 8-byte
+# entries SPTM also uses for its separate per-lock-group verify loop, read via `ldr xN,[xM,#0x848]`
+# there) decodes to this same +0x848 by the same (imm12*8) arithmetic, so it's very likely the same
+# field moved rather than a different mechanism -- but unlike AMCC_LIT's branch sites (confirmed by
+# string cross-reference and a unique whole-image match), this offset has NOT been confirmed by an
+# actual guest boot. If a live SPTM-virt run on this chip rejects CTRR-locked register reads after
+# patching, re-derive this from that run first rather than trusting it.
+AMCC_LIT_STASH_OFF = 0x848
 # sptm_init_mte_boundaries: the tag storage from the tag-offset register (13 words; the window's
 # base register differs between builds), then the comparison with what the window implies, then
 # a TBZ on the register's enable bit, which some builds precede with an ADRP of their own.
@@ -128,11 +148,20 @@ def plan(image, entry_off):
     x = _one(words, CTXR_LOCK, "ctXr lock check")
     for k in (3, 6, 9, 12):
         patch("ctXr lock check", x + k, NOP)
-    a = _one(words, AMCC, "AMCC CTRR match")
-    for k in (8, 11, 26, 29):
-        patch("AMCC CTRR match", a + k, NOP)
-    # The stash SPTM keeps its expected CTRR bounds in: the offset its AMCC check loads them from.
-    stash = ((words[a + 3] >> 10) & 0xFFF) * 8
+    hits = find(words, AMCC)
+    if len(hits) > 1:
+        raise SptmPatchError(f"AMCC CTRR match: {len(hits)} matches in this SPTM, need exactly one")
+    if hits:
+        a = hits[0]
+        for k in (8, 11, 26, 29):
+            patch("AMCC CTRR match", a + k, NOP)
+        # The stash SPTM keeps its expected CTRR bounds in: the offset its AMCC check loads them from.
+        stash = ((words[a + 3] >> 10) & 0xFFF) * 8
+    else:
+        a = _one(words, AMCC_LIT, "AMCC CTRR match")
+        for k in (1, 4, 19, 22):
+            patch("AMCC CTRR match", a + k, NOP)
+        stash = AMCC_LIT_STASH_OFF
 
     mte = None
     if MTE_MARKER in image:

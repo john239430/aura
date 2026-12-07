@@ -1301,7 +1301,8 @@ bool hv_handle_dabort(struct exc_info *ctx)
     dprintf("hv_handle_abort(): stage 1 0x%0lx -> 0x%lx\n", far, ipa);
 
     if (!ipa) {
-        printf("HV: stage 1 translation failed at VA 0x%0lx\n", far);
+        printf("HV: stage 1 translation failed at VA 0x%0lx (esr=%#lx elr=%#lx far=%#lx)\n",
+               far, esr, ctx->elr, far);
         return false;
     }
 

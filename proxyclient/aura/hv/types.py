@@ -43,6 +43,7 @@ class HV_EVENT(IntEnum):
     TPM = 8
     XFER = 9  # one event per HvXfer doorbell command (src/hv/windows/hv_xfer.c)
     SYSREG_ASSIST_READY = 10
+    HOSTSVC = 11  # synchronous EL2 -> host request, e.g. disk backing (src/hv/windows/hv_hostsvc.c)
 
 VMProxyHookData = Struct(
     "flags" / RegAdapter(MMIOTraceFlags),

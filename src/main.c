@@ -32,6 +32,29 @@
 #include "smp.h"
 #include "stage1_config.h"
 #include "stage1_proxy.h"
+#ifdef AURA_AUTOLAUNCH
+#include "hv/windows/native_launch.h"
+
+/* The M4 MacBook Windows launch without a host (BOOT-WITHOUT-MAC.md): Windows' disk on an internal-SSD
+ * partition (the one AUTOLAUNCH_DISK_GUID names, else the one that holds a Windows disk), the firmware in
+ * \AURA on one of its FAT32 partitions, the clock from the PMU's RTC. */
+/* An installed auto-launch Stage 2 gives a host this long to claim the boot (tools/reboot_air.py claims it at once,
+ * tools/fresh_launch.sh's nop does too) before it starts Windows. */
+#define AUTOLAUNCH_HOST_WINDOW_MS 10000
+
+static const struct native_launch_cfg autolaunch_cfg = {
+    .magic = NL_MAGIC,
+    .version = NL_VERSION,
+#ifdef AURA_AUTOLAUNCH_DISK_GUID_BYTES /* make AUTOLAUNCH_DISK_GUID=<GUID> */
+    .disk_guid = {AURA_AUTOLAUNCH_DISK_GUID_BYTES},
+#endif /* else all zero: windows_native_launch() finds the partition */
+    .hv_config = 0x2 | 0x10, /* framebuffer shadow, MTP (keyboard, trackpad) */
+    .flags = NL_USB_PORT2 | NL_CPU_CLOCKS | NL_WLAN,
+    .append_offset = 0x1e00000,
+    .fw_path = "\\AURA\\MU.GZ",
+    .ramdisk_path = "\\AURA\\LOADER.GZ",
+};
+#endif
 #include "string.h"
 #include "tps6598x.h"
 #include "uart.h"
@@ -191,6 +214,10 @@ void run_actions(void)
 
     /* An enforcing build never gives a USB host the proxy: it would run unsigned code. */
     u32 window_ms = secboot_host_proxy_allowed() ? stage1_config_window_ms() : 0;
+#ifdef AURA_AUTOLAUNCH
+    if (!window_ms && !stage1_window_done && secboot_host_proxy_allowed())
+        window_ms = AUTOLAUNCH_HOST_WINDOW_MS;
+#endif
     /* aura-proxy: wait for a host, then boot as normal if none came. */
     if (aura_proxy_enabled() && secboot_host_proxy_allowed() &&
         window_ms < STAGE1_PROXY_REQUEST_MS) {
@@ -264,6 +291,26 @@ void run_actions(void)
         printf("Valid payload found\n");
         return;
     }
+#ifdef AURA_AUTOLAUNCH
+    if (stage1_window_result == STAGE1_PROXY_TIMEOUT) {
+        printf("No host: launching Windows from the internal SSD\n");
+        int r = windows_native_launch(&autolaunch_cfg);
+        if (r == 2) { /* SYSTEM_RESET */
+            printf("Windows restarted the Mac\n");
+            flush_and_reboot();
+        }
+        if (r == 1) {
+            /* SYSTEM_OFF. Not SMC MBSE = off1: without the PMU's shutdown flag (its place on this PMU is
+             * not in the ADT) that restarts the Mac, and Windows would come back up. Stay off-screen and idle
+             * until the power button is held. */
+            printf("Windows shut down: hold the power button to turn the Mac off\n");
+            wdt_disable();
+            while (true)
+                sysop("wfi");
+        }
+        printf("The Windows launch did not start; falling back to the proxy\n");
+    }
+#endif
     fb_set_active(true);
 
     printf("No valid payload found\n");
@@ -503,12 +550,17 @@ next_stage:
 #ifndef BRINGUP
     if (chip_id != T8152) {
         usb_iodev_shutdown();
+#if !defined(SPTM_VIRT) && !defined(NO_KBOOT)
         /*
          * A controller that could not be stopped keeps its buffers: boot on with
          * them reserved, so the kernel never hands out memory it may still write.
+         * Linux-specific (a Linux kernel's own allocator is what this protects
+         * against reusing the memory); SPTM_VIRT's next stage is never one, and
+         * kboot.o is not linked in this build (see the Makefile).
          */
         if (kboot_reserve_usb_dma())
             printf("USB: retained DMA not fully reserved; booting on\n");
+#endif
         /* Its firmware may still use memory the next stage will reuse. */
         if (display_shutdown(DCP_SLEEP_IF_EXTERNAL) < 0) {
             printf("Display handoff failed; returning to proxy\n");

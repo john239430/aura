@@ -36,7 +36,13 @@
 #include "tinf/tinf.h"
 
 #ifdef AURA_WINDOWS
+#include "hv/windows/hv_hostsvc.h"
 #include "hv/windows/hv_xfer.h"
+#include "hv/windows/hv_xhci.h"
+#include "hv/windows/hv_vnvme.h"
+#include "hv/windows/hv_wlan.h"
+#include "hv/windows/native_launch.h"
+#include "smc.h"
 #include "hv/windows/windows_n1.h"
 #endif
 
@@ -436,30 +442,43 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             break;
 
         case P_KBOOT_BOOT:
-#ifdef SPTM_VIRT_ESP
-            /* The Linux kboot/DT/GPU/PCIe tree is gated out of SPTM_VIRT_ESP builds (see
-             * payload.c); a macOS-only ESP stage 2 never services this proxy command. */
-            panic("proxy: P_KBOOT_BOOT is gated out of SPTM_VIRT_ESP builds\n");
+#if defined(SPTM_VIRT) || defined(NO_KBOOT)
+            /* The Linux kboot/DT/GPU/PCIe tree is gated out of SPTM_VIRT builds (see
+             * payload.c); a macOS-tracing build never services this proxy command, and
+             * linking it in is what pushed a Stage 1 image past the DCP log buffer limit. */
+            panic("proxy: P_KBOOT_BOOT is gated out of SPTM_VIRT builds\n");
 #else
             if (kboot_boot((void *)request->args[0]) == 0)
                 return 1;
 #endif
             break;
         case P_KBOOT_SET_CHOSEN:
+#if defined(SPTM_VIRT) || defined(NO_KBOOT)
+            panic("proxy: P_KBOOT_SET_CHOSEN is gated out of SPTM_VIRT builds\n");
+#else
             reply->retval = kboot_set_chosen((void *)request->args[0], (void *)request->args[1]);
+#endif
             break;
         case P_KBOOT_SET_INITRD:
+#if defined(SPTM_VIRT) || defined(NO_KBOOT)
+            panic("proxy: P_KBOOT_SET_INITRD is gated out of SPTM_VIRT builds\n");
+#else
             kboot_set_initrd((void *)request->args[0], request->args[1]);
+#endif
             break;
         case P_KBOOT_PREPARE_DT:
-#ifdef SPTM_VIRT_ESP
-            panic("proxy: P_KBOOT_PREPARE_DT is gated out of SPTM_VIRT_ESP builds\n");
+#if defined(SPTM_VIRT) || defined(NO_KBOOT)
+            panic("proxy: P_KBOOT_PREPARE_DT is gated out of SPTM_VIRT builds\n");
 #else
             reply->retval = kboot_prepare_dt((void *)request->args[0]);
 #endif
             break;
         case P_KBOOT_SET_UBOOT:
+#if defined(SPTM_VIRT) || defined(NO_KBOOT)
+            panic("proxy: P_KBOOT_SET_UBOOT is gated out of SPTM_VIRT builds\n");
+#else
             reply->retval = kboot_set_uboot((void *)request->args[0], (void *)request->args[1]);
+#endif
             break;
         case P_KBOOT_BOOT_STORAGE:
             if (payload_boot_storage((const char *)request->args[0]) == 0)
@@ -646,6 +665,9 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
         case P_HV_WINDOWS_ECPU_BOOT_STATE:
             reply->retval = hv_windows_configure_ecpu(request->args[0], request->args[1]);
             break;
+        case P_HV_WINDOWS_HOSTSVC:
+            reply->retval = (u64)hv_hostsvc_shared();
+            break;
 #endif
         case P_HV_WINDOWS_HEAP_HIGH_WATER:
 #ifdef AURA_WINDOWS
@@ -723,6 +745,83 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
         case P_NVME_FLUSH:
             reply->retval = nvme_flush(request->args[0]);
             break;
+        case P_NVME_READ_BLOCKS:
+            reply->retval = nvme_read_blocks(request->args[0], request->args[1],
+                                             (void *)request->args[2], request->args[3]);
+            break;
+        case P_NVME_WRITE_BLOCKS:
+            reply->retval = nvme_write_blocks(request->args[0], request->args[1],
+                                              (const void *)request->args[2], request->args[3]);
+            break;
+        case P_NVME_ZERO_BLOCKS:
+            reply->retval = nvme_zero_blocks(request->args[0], request->args[1], request->args[2]);
+            break;
+        case P_NVME_SET_FENCE: {
+            u64 guid[2] = {request->args[0], request->args[1]};
+            reply->retval = nvme_set_write_fence((const u8 *)guid);
+            break;
+        }
+        case P_NVME_FENCE:
+            reply->retval = request->args[0] ? nvme_write_fence_hi() : nvme_write_fence_lo();
+            break;
+#ifdef AURA_WINDOWS
+        case P_XHCI_ANS_DISK:
+            reply->retval = hv_xhci_set_ans_disk(request->args[0], request->args[1], request->args[2],
+                                                 request->args[3]);
+            break;
+        case P_NATDISK_RESET:
+            hv_natdisk_reset();
+            break;
+        case P_NATDISK_ADD:
+            reply->retval = hv_natdisk_add(request->args[0], request->args[1], request->args[2], request->args[3]);
+            break;
+        case P_NATDISK_ENABLE:
+            reply->retval = hv_natdisk_enable(request->args[0], request->args[1]);
+            break;
+        case P_SMC_OPEN:
+            smc_shared_retry();
+            reply->retval = smc_shared() != NULL;
+            break;
+        case P_SMC_READ: {
+            u64 v = 0;
+            u32 size = request->args[1];
+            if (!smc_shared() || size > 8 || smc_read(smc_shared(), request->args[0], &v, size))
+                reply->status = S_ERROR;
+            reply->retval = v;
+            break;
+        }
+        case P_SMC_WRITE32:
+            reply->retval = smc_shared() ? smc_write_u32(smc_shared(), request->args[0], request->args[1]) : -1;
+            break;
+        case P_SMC_KEY_INFO: {
+            u8 size;
+            u32 type;
+            reply->retval = (smc_shared() && !smc_key_info(smc_shared(), request->args[0], &size, &type))
+                                ? ((u64)size << 32 | type)
+                                : ~0ULL;
+            break;
+        }
+        case P_SMC_KEY_BY_INDEX: {
+            u32 key;
+            reply->retval = (smc_shared() && !smc_key_by_index(smc_shared(), request->args[0], &key)) ? key : ~0ULL;
+            break;
+        }
+        case P_SMC_POLL:
+            if (smc_shared())
+                smc_poll(smc_shared());
+            break;
+        case P_WLAN_ENABLE: /* bit 0 on; bit 1 no Bluetooth; bit 2 no Wi-Fi */
+            hv_wlan_set_enabled(request->args[0] & 1);
+            hv_wlan_set_functions(!(request->args[0] & 4), !(request->args[0] & 2));
+            break;
+        case P_WINDOWS_NATIVE_LAUNCH: {
+            int result = windows_native_launch((const struct native_launch_cfg *)request->args[0]);
+            if (result < 0)
+                reply->status = S_ERROR;
+            reply->retval = result;
+            break;
+        }
+#endif
 
         case P_MCC_GET_CARVEOUTS:
             reply->retval = (u64)mcc_carveouts;

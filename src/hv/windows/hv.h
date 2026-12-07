@@ -17,11 +17,18 @@
 void hv_windows_system_exit(bool reset) __attribute__((noreturn));
 void hv_windows_abort_guest(void);
 int hv_windows_configure(u64 flags);
+/* An M4 (T8132) MacBook this path supports: J715 (board 0x2e), J713 (0x2c) or J604 (0x22). */
+bool hv_windows_t8132_laptop(void);
 int hv_windows_configure_ecpu(u64 state, u64 khz);
 bool hv_windows_guest_compat_enabled(void);
 bool hv_windows_serial_capture_enabled(void);
 bool hv_windows_serial_cdc_enabled(void);
 bool hv_windows_mtp_enabled(void);
+/* Deliver an emulated-device interrupt (GSIV) to the Windows startup carrier via
+ * the per-CPU device queue + VI doorbell (hv_exc.c). Used by the emulated xHCI. */
+void hv_windows_raise_device_irq(u32 vintid);
+/* The same, to one core that can take it now (an idle one first), as a GIC in 1-of-N mode would. */
+void hv_windows_raise_device_irq_any(u32 vintid);
 bool hv_windows_cpufreq_owned(void);
 bool hv_windows_can_prepare_device(void);
 void hv_windows_quarantine(void);
@@ -77,7 +84,12 @@ typedef enum _hv_entry_type {
     HV_XFER, /* one event per bulk-channel doorbell -- see hv_xfer.c */
     /* Mu has initialized its vectors and reached a safe exception-hook point. */
     HV_SYSREG_ASSIST_READY,
+    HV_HOSTSVC, /* synchronous EL2 -> host request (disk backing) -- see hv_hostsvc.c */
 } hv_entry_type;
+
+/* Guest framebuffer (BGRA shadow) access for the host-service channel. */
+bool hv_fb_describe(u64 *base, u32 *width, u32 *height, u32 *stride_bytes);
+void hv_fb_flush_shadow(void);
 
 /* VM */
 void hv_pt_init(void);
@@ -202,6 +214,7 @@ void hv_el2_enter(u64 cause);
 void hv_el2_exit(void);
 void hv_report_t8142_el2_acct(void);
 void hv_report_t8132_windows_state(struct exc_info *ctx);
+void hv_report_t8132_usb_port2(void);
 void hv_check_t8142_bugcheck(void);
 void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx);
 
