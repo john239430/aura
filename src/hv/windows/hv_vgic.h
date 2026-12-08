@@ -617,6 +617,7 @@ void hv_vgic3_set_igrpen1(u64 reg);
 u64 hv_vgic3_get_igrpen1(void);
 
 bool hv_vgic3_spi_enabled(u32 intid);
+int hv_vgic3_spi_route_cpu(u32 intid, u64 *irouter);
 
 typedef struct {
     u32 vintid;

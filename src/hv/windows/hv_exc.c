@@ -2632,9 +2632,9 @@ static void hv_gic_cpuif_send_sgi(u64 val)
 }
 
 /*
- * An emulated device's SPI delivered the way a GIC in 1-of-N routing does: to ONE core that can take it now --
- * one idling in EL2 for its guest's WFI (round robin), else this one -- marked pending on that core's software CPU
- * interface and kicked like an SGI. hv_windows_raise_device_irq() pends on the calling core, which for the NVMe
+ * An emulated device's SPI delivered to the core the guest routed it to (GICD_IROUTER, IRM = 0); for 1-of-N routing
+ * (IRM = 1) to ONE core that can take it now -- one idling in EL2 for its guest's WFI (round robin), else this one.
+ * Marked pending on that core's software CPU interface and kicked like an SGI. hv_windows_raise_device_irq() pends on the calling core, which for the NVMe
  * controller is the one that just submitted I/O, often with interrupts masked (session 101: 100 ms waits).
  */
 void hv_windows_raise_device_irq_any(u32 vintid)
@@ -2646,6 +2646,10 @@ void hv_windows_raise_device_irq_any(u32 vintid)
     }
     static u32 rr;
     int self = smp_id(), target = -1;
+    /* The core Windows routed the SPI to, when it named one: only there is its handler connected. */
+    int routed = hv_vgic3_spi_route_cpu(vintid, NULL);
+    if (routed >= 0 && gic_cpuif[routed].valid)
+        target = routed;
     for (u32 n = 0; n < MAX_CPUS && target < 0; n++) {
         int cpu = (int)((rr + n) % MAX_CPUS);
         if (cpu != self && hv_wfi_idle[cpu] && gic_cpuif[cpu].valid &&

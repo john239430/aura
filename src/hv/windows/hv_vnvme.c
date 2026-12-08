@@ -714,6 +714,16 @@ static bool irq_allowed(void)
 
 static void raise_irq(void)
 {
+#ifdef ENABLE_VGIC_MODULE
+    static bool route_logged;
+    if (!route_logged) {
+        u64 r = 0;
+        int cpu = hv_vgic3_spi_route_cpu(HV_VNVME_GSIV, &r);
+        route_logged = true;
+        printf("vnvme: Windows routes INTA# (GSIV %u) to %s %d (IROUTER %#lx)\n", HV_VNVME_GSIV,
+               cpu >= 0 ? "CPU" : "any CPU, 1-of-N:", cpu, (unsigned long)r);
+    }
+#endif
     ev(EV_RAISE, 0, intms);
     irq_inflight = true;
     inflight_since = mrs(CNTPCT_EL0);
@@ -954,9 +964,11 @@ void hv_map_vnvme(void)
 }
 
 /*
- * From hv_tick (boot CPU). An INTx line stays asserted while completions are unconsumed; the raise above is
- * an edge, so a completion whose interrupt was lost (posted before Windows enabled the line, say) would wait
- * forever. Re-raise when a CQ has held unconsumed entries, unchanged, for a whole tick. Every 10 s: totals.
+ * From hv_tick (boot CPU), every 2 ms. An INTx line stays asserted while completions are unconsumed; the raise
+ * above is an edge, so a completion whose interrupt was lost (posted before Windows enabled the line, say) would
+ * wait forever. Re-raise when a CQ has held unconsumed entries, unchanged, for a whole check. (Every 100 ms until
+ * 2026-12-07: each lost interrupt then cost a disk request 100-200 ms, and Windows showed the SSD ~98% busy.)
+ * Every 10 s: totals.
  */
 void hv_vnvme_tick(void)
 {
@@ -965,7 +977,7 @@ void hv_vnvme_tick(void)
     if (!vnvme_mapped || smp_id() != boot_cpu_idx)
         return;
     u64 f = mrs(CNTFRQ_EL0), now = mrs(CNTPCT_EL0);
-    if (!f || now - last < f / 10)
+    if (!f || now - last < f / 500)
         return;
     last = now;
     spin_lock(&vnvme_lock);

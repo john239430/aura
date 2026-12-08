@@ -2101,6 +2101,29 @@ bool hv_vgic3_spi_enabled(u32 intid)
     return distributor->gicd_interrupt_set_enable_regs[intid / 32] & BIT(intid % 32);
 }
 
+/*
+ * The core the guest routed SPI `intid` to (GICD_IROUTER<n> with IRM = 0), or -1 when it asked for 1-of-N delivery
+ * (IRM = 1) or names no core we run. Windows connects a device's interrupt only on the cores of its affinity, so an
+ * SPI raised on another core finds no handler there and is lost (the vNVMe's 100 ms rescues, 2026-12-07).
+ */
+int hv_vgic3_spi_route_cpu(u32 intid, u64 *irouter)
+{
+    if (!distributor || intid < 32 || intid >= 1020)
+        return -1;
+    u64 r = distributor->gicd_interrupt_router_regs[intid - 32];
+    if (irouter)
+        *irouter = r;
+    if (r & BIT(31))
+        return -1;
+    u64 mpidr = (u64)MPIDR_AFF0(r) | ((u64)MPIDR_AFF1(r) << 8) | ((u64)MPIDR_AFF2(r) << 16) |
+                ((u64)MPIDR_AFF3(r) << 32);
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++)
+        if ((cpu == boot_cpu_idx || smp_is_alive(cpu)) &&
+            (smp_get_mpidr(cpu) & 0xff00ffffffUL) == (mpidr & 0xff00ffffffUL))
+            return cpu;
+    return -1;
+}
+
 #endif
 
 /**
