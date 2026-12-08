@@ -609,6 +609,55 @@ static const u8 mouse_cfg_desc[] = {
     (u8)(sizeof(ptp_report_desc) & 0xff), (u8)(sizeof(ptp_report_desc) >> 8), /* HID: report len */
     0x07, 0x05, 0x81, 0x03, 0x40, 0x00, 0x01,             /* EP1 IN, interrupt, mps 64, interval 1 */
 };
+/*
+ * The descriptor Windows reads: ptp_report_desc with every contact's X and Y Physical Maximum set to this
+ * Mac's trackpad size (hv_xhci_ptp_set_size), which can change only until the descriptor is first served.
+ */
+static u8 ptp_desc_live[sizeof(ptp_report_desc)];
+static bool ptp_desc_copied, ptp_desc_served;
+
+static u8 *ptp_desc(void)
+{
+    if (!ptp_desc_copied) {
+        memcpy(ptp_desc_live, ptp_report_desc, sizeof(ptp_desc_live));
+        ptp_desc_copied = true;
+    }
+    return ptp_desc_live;
+}
+
+bool hv_xhci_ptp_set_size(u16 x, u16 y)
+{
+    if (ptp_desc_served || !x || !y || x > 0x7fff || y > 0x7fff)
+        return false;
+    u8 *d = ptp_desc();
+    u8 copy[sizeof(ptp_desc_live)];
+    memcpy(copy, d, sizeof(copy));
+    u32 nx = 0, ny = 0;
+    /* Walk the short items; Physical Maximum is global tag 0x44 (two data bytes: 0x46). */
+    for (u32 i = 0; i < sizeof(copy);) {
+        u8 prefix = copy[i], size = prefix & 3;
+        if (prefix == 0xfe) /* a long item: never in this descriptor */
+            return false;
+        size = size == 3 ? 4 : size;
+        if (i + 1 + size > sizeof(copy))
+            return false;
+        if (prefix == 0x46) {
+            u16 v = copy[i + 1] | (copy[i + 2] << 8);
+            u16 n = v == PTP_PHYS_X ? x : v == PTP_PHYS_Y ? y : v;
+            nx += v == PTP_PHYS_X;
+            ny += v == PTP_PHYS_Y;
+            copy[i + 1] = n;
+            copy[i + 2] = n >> 8;
+        }
+        i += 1 + size;
+    }
+    if (nx != PTP_MAX_CONTACTS || ny != PTP_MAX_CONTACTS)
+        return false;
+    memcpy(d, copy, sizeof(copy));
+    return true;
+}
+
+_Static_assert(PTP_PHYS_X != PTP_PHYS_Y, "the size patch tells X from Y by value");
 _Static_assert(HV_PTP_MAX_CONTACTS == PTP_MAX_CONTACTS && HV_PTP_LOG_X == PTP_LOG_X && HV_PTP_LOG_Y == PTP_LOG_Y,
                "hv_xhci.h and hv_ptp_desc.h disagree");
 
@@ -722,7 +771,7 @@ static u32 xhci_control_in(struct xhci_slot *s, u64 buf, u32 len)
             case 0x03: d = didx ? str_empty : str_lang;
                        dlen = didx ? sizeof(str_empty) : sizeof(str_lang); break;
             case 0x22: /* HID report (keyboard, trackpad) */
-                if (mouse) { d = ptp_report_desc; dlen = sizeof(ptp_report_desc); }
+                if (mouse) { d = ptp_desc(); dlen = sizeof(ptp_desc_live); ptp_desc_served = true; }
                 else if (!msc) { d = hid_report_desc; dlen = sizeof(hid_report_desc); }
                 break;
             default: break;

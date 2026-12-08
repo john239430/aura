@@ -216,6 +216,8 @@ def main():
              f"#define PTP_ID_MODE {ID_MODE}", f"#define PTP_ID_SELECT {ID_SELECT}",
              f"#define PTP_MAX_CONTACTS {MAX_CONTACTS}",
              f"#define PTP_LOG_X {LOG_X}", f"#define PTP_LOG_Y {LOG_Y}",
+             f"#define PTP_PHYS_X {PHYS_X} /* 0.01 inch: every contact's X Physical Maximum (hv_xhci_ptp_set_size) */",
+             f"#define PTP_PHYS_Y {PHYS_Y}",
              f"#define PTP_TOUCH_LEN {1 + size[('in', ID_TOUCH)]} /* report id + 5 x 6 + 4 */",
              f"#define PTP_MOUSE_LEN {1 + size[('in', ID_MOUSE)]}", "",
              "static const u8 ptp_report_desc[] = {"]

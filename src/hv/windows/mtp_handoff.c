@@ -495,6 +495,8 @@ static u64 tpfw_iova;
 static u32 tpfw_len;
 static u8 tp_state;
 static u64 tp_deadline;
+static u64 tp_dims_at, tp_dims_deadline; /* the trackpad's size report (tp_dims_ask / tp_dims_answer) */
+static void tp_dims_answer(const u8 *payload, u32 plen, u32 rc);
 
 static void mtp_tpfw_map(void)
 {
@@ -722,6 +724,10 @@ static void mtp_tp_ack(const u8 *p, const u8 *payload)
     u32 rc = p[12] | (p[13] << 8) | (p[14] << 16) | ((u32)p[15] << 24);
     u8 op = plen ? payload[0] : 0;
 
+    if (iface == TP_IFACE && op == 0xd9 && tp_dims_deadline) {
+        tp_dims_answer(payload, plen, rc);
+        return;
+    }
     if (iface == STM_IFACE && (tp_state == TP_ID0 || tp_state == TP_ID1) && op == (tp_state == TP_ID0 ? 0x10 : 0x11)) {
         printf("mtp-tp: stm report %#x -> rc=%#x len=%u:", op, rc, plen);
         for (u32 i = 1; i < plen && i < 20; i++)
@@ -822,12 +828,22 @@ static void tp_flush(void)
  * contact.  The frames carry no finger identity usable here, so contacts are tracked by position: each
  * contact still down takes the nearest finger of the new frame (within TP_MATCH units), a contact left
  * without one is reported once more with tip 0 at its last position and freed, and new fingers get free
- * ids.  Coordinates: X + 5900 (0..12400); 7400 - Y (0..7600): the pad's Y runs -200 (bottom) .. 7400 (top)
+ * ids.  Coordinates go through tp_geo (tp_map_x/y); on the J715 X + 5900 (0..12400) and 7400 - Y (0..7600): the pad's
+ * Y runs -200 (bottom) .. 7400 (top)
  * and grows upward, a touchpad's grows downward.  (Was 200 - Y: everything clamped to the top edge, so the
  * pointer only moved sideways -- session 106, 2026-12-06.)
  */
-#define TP_PAD_MAX_Y 7400
 #define TP_MATCH 2500 /* device units (~26 mm) a finger may move between frames and keep its contact */
+
+/*
+ * The trackpad's surface in its own units (x grows right, y grows up), mapped onto the touchpad's fixed
+ * logical range (HV_PTP_LOG_X x HV_PTP_LOG_Y). The J715's, measured (sessions 106-107), map one to one.
+ * Another MacBook's trackpad has another size: it reports it in feature report 0xd9 (tp_dims_answer), which
+ * replaces these and the descriptor's physical size while Windows has not yet read the touchpad.
+ */
+static struct {
+    s32 x_min, x_max, y_min, y_max;
+} tp_geo = {-5900, 6500, -200, 7400};
 static struct {
     bool down;
     u8 id;
@@ -839,6 +855,72 @@ static u8 ptp_next_id;
 static u16 ptp_clamp(s32 v, s32 max)
 {
     return (u16)(v < 0 ? 0 : v > max ? max : v);
+}
+
+static u16 tp_map_x(s32 x)
+{
+    return ptp_clamp((s32)((s64)(x - tp_geo.x_min) * HV_PTP_LOG_X / (tp_geo.x_max - tp_geo.x_min)), HV_PTP_LOG_X);
+}
+
+static u16 tp_map_y(s32 y)
+{
+    return ptp_clamp((s32)((s64)(tp_geo.y_max - y) * HV_PTP_LOG_Y / (tp_geo.y_max - tp_geo.y_min)), HV_PTP_LOG_Y);
+}
+
+/*
+ * The trackpad's own size: feature report 0xd9 on its interface, asked once 200 ms after it is READY (when the
+ * enable report has had its answer). Read as {id, le32 width, le32 height (0.01 mm), s16 x_min, y_min, x_max,
+ * y_max (its units)}, the dimensions report Linux's MacBook trackpad driver reads; the raw answer is always
+ * logged. Used only when every number is plausible and Windows has not read the touchpad yet. The J715 keeps
+ * its measured geometry whatever the answer (it is logged against it).
+ */
+static void tp_dims_ask(void)
+{
+    u8 r = 0xd9;
+    tp_dims_at = 0;
+    tp_dims_deadline = mrs(CNTPCT_EL0) + 2 * mrs(CNTFRQ_EL0);
+    mtp_dchid_send(mtp_profile->mtp_data, TP_IFACE, 0x81, &r, 1); /* feature GET_REPORT */
+    printf("mtp-tp: asked the trackpad for its size (feature report 0xd9)\n");
+}
+
+static void tp_dims_answer(const u8 *payload, u32 plen, u32 rc)
+{
+    tp_dims_deadline = 0;
+    printf("mtp-tp: size report rc=%#x len=%u:", rc, plen);
+    for (u32 i = 0; i < plen && i < 40; i++)
+        printf(" %02x", payload[i]);
+    printf("\n");
+    if (rc || plen < 17)
+        return;
+    u32 w = payload[1] | (payload[2] << 8) | (payload[3] << 16) | ((u32)payload[4] << 24);
+    u32 h = payload[5] | (payload[6] << 8) | (payload[7] << 16) | ((u32)payload[8] << 24);
+    s32 x0 = (s16)(payload[9] | (payload[10] << 8)), y0 = (s16)(payload[11] | (payload[12] << 8));
+    s32 x1 = (s16)(payload[13] | (payload[14] << 8)), y1 = (s16)(payload[15] | (payload[16] << 8));
+    printf("mtp-tp: read as %u x %u (0.01 mm), x %d..%d, y %d..%d\n", w, h, x0, x1, y0, y1);
+    bool sane = w >= 6000 && w <= 25000 && h >= 4000 && h <= 15000 && x1 - x0 >= 5000 && x1 - x0 <= 30000 &&
+                y1 - y0 >= 3000 && y1 - y0 <= 20000 && x0 < 0 && x1 > 0 && y0 <= 0 && y1 > 0;
+    if (!sane) {
+        printf("mtp-tp: not a plausible size: keeping the J715's geometry\n");
+        return;
+    }
+    if (board_id == 0x2e) {
+        printf("mtp-tp: J715: keeping the measured geometry (x %d..%d, y %d..%d); the report %s it\n", tp_geo.x_min,
+               tp_geo.x_max, tp_geo.y_min, tp_geo.y_max,
+               x0 == tp_geo.x_min && x1 == tp_geo.x_max && y0 == tp_geo.y_min && y1 == tp_geo.y_max ? "matches"
+                                                                                                  : "differs from");
+        return;
+    }
+    u16 px = (u16)((w * 10 + 127) / 254), py = (u16)((h * 10 + 127) / 254); /* 0.01 mm -> 0.01 inch */
+    if (!hv_xhci_ptp_set_size(px, py)) {
+        printf("mtp-tp: Windows has already read the touchpad: keeping the J715's geometry this boot\n");
+        return;
+    }
+    tp_geo.x_min = x0;
+    tp_geo.x_max = x1;
+    tp_geo.y_min = y0;
+    tp_geo.y_max = y1;
+    printf("mtp-tp: touchpad fitted to this trackpad: %u.%02u x %u.%02u in, x %d..%d, y %d..%d\n", px / 100, px % 100,
+           py / 100, py % 100, x0, x1, y0, y1);
 }
 
 static void tp_ptp_frame(const u8 *r, u32 n, u8 buttons)
@@ -894,8 +976,8 @@ static void tp_ptp_frame(const u8 *r, u32 n, u8 buttons)
         out[no].id = ptp[k].id;
         out[no].tip = ptp[k].down;
         out[no].confidence = true;
-        out[no].x = ptp_clamp(ptp[k].x + 5900, HV_PTP_LOG_X);
-        out[no].y = ptp_clamp(TP_PAD_MAX_Y - ptp[k].y, HV_PTP_LOG_Y);
+        out[no].x = tp_map_x(ptp[k].x);
+        out[no].y = tp_map_y(ptp[k].y);
         no++;
     }
     for (u32 f = 0; f < nf && no < HV_PTP_MAX_CONTACTS; f++) {
@@ -923,8 +1005,8 @@ static void tp_ptp_frame(const u8 *r, u32 n, u8 buttons)
         out[no].id = ptp[k].id;
         out[no].tip = true;
         out[no].confidence = true;
-        out[no].x = ptp_clamp(fx[f] + 5900, HV_PTP_LOG_X);
-        out[no].y = ptp_clamp(TP_PAD_MAX_Y - fy[f], HV_PTP_LOG_Y);
+        out[no].x = tp_map_x(fx[f]);
+        out[no].y = tp_map_y(fy[f]);
         no++;
     }
     bool btn = (buttons & 1) && hv_xhci_ptp_button();
@@ -1009,6 +1091,12 @@ static void mtp_dchid_poll(void)
         mtp_tp_probe_step();
     if (tp_state >= TP_ID0 && tp_state <= TP_RESET_SENT && mrs(CNTPCT_EL0) >= tp_deadline)
         mtp_tp_fail("timed out");
+    if (tp_dims_at && tp_state == TP_LIVE && mrs(CNTPCT_EL0) >= tp_dims_at)
+        tp_dims_ask();
+    if (tp_dims_deadline && mrs(CNTPCT_EL0) >= tp_dims_deadline) {
+        tp_dims_deadline = 0;
+        printf("mtp-tp: no answer to the size report: keeping the J715's geometry\n");
+    }
     if (kbd_blink_off_at && mrs(CNTPCT_EL0) >= kbd_blink_off_at) {
         kbd_blink_off_at = 0;
         kbd_led_send(kbd_led_state);
@@ -1071,6 +1159,7 @@ static void mtp_dchid_poll(void)
                         u8 en[2] = {0x02, 0x01};
                         mtp_dchid_send(mtp_profile->mtp_data, TP_IFACE, 0x80, en, 2);
                     }
+                    tp_dims_at = mrs(CNTPCT_EL0) + mrs(CNTFRQ_EL0) / 5; /* then its size (tp_dims_ask) */
                 }
             }
             if (p[1] == 0x12 && payload[0] == 0xa2 && (p[10] | (p[11] << 8)) >= 2) /* the firmware's "interface not ready" */

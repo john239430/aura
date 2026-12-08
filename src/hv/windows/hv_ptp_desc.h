@@ -12,6 +12,8 @@
 #define PTP_MAX_CONTACTS 5
 #define PTP_LOG_X 12400
 #define PTP_LOG_Y 7600
+#define PTP_PHYS_X 514 /* 0.01 inch: every contact's X Physical Maximum (hv_xhci_ptp_set_size) */
+#define PTP_PHYS_Y 315
 #define PTP_TOUCH_LEN 35 /* report id + 5 x 6 + 4 */
 #define PTP_MOUSE_LEN 5
 

@@ -29,6 +29,9 @@ struct ptp_contact {
     u16 x, y;
 };
 bool hv_xhci_ptp_active(void);
+/* The touchpad's physical size in its report descriptor, in 0.01 inch (the J715's 514 x 315 until set). Only
+ * before Windows reads the descriptor: false afterwards, or for a size the descriptor cannot carry. */
+bool hv_xhci_ptp_set_size(u16 x_hundredths_inch, u16 y_hundredths_inch);
 bool hv_xhci_ptp_surface(void); /* selective reporting: contacts wanted */
 bool hv_xhci_ptp_button(void);  /* selective reporting: the click wanted */
 void hv_xhci_ptp_report(const struct ptp_contact *c, u32 n, bool button);
