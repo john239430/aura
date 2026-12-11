@@ -208,6 +208,7 @@ typedef enum {
 
     P_DAPF_INIT_ALL = 0x1200,
     P_DAPF_INIT,
+    P_DAPF_INIT_T8132_HALTED, /* the T8132 bank of a consumer the caller found halted (the J715 AOP) */
 
     P_CPUFREQ_INIT = 0x1300,
     P_CPUFREQ_GET_CLUSTER_HZ,

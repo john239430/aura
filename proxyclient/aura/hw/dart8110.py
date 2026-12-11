@@ -320,8 +320,6 @@ class DART8110(Reloadable):
                         OFFSET=l1addr >> self.PAGE_BITS, VALID=1)
                     l0[l0idx] = l0pte.value
                     dirty.add(ttbr.ADDR << self.PAGE_BITS)
-                else:
-                    l2addr = l1pte.OFFSET << self.PAGE_BITS
                 l1page = l0pte.OFFSET
             else:
                 l1page = ttbr.ADDR

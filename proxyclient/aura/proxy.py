@@ -866,6 +866,7 @@ class AuraProxy(Reloadable):
 
     P_DAPF_INIT_ALL = 0x1200
     P_DAPF_INIT = 0x1201
+    P_DAPF_INIT_T8132_HALTED = 0x1202
 
     P_CPUFREQ_INIT = 0x1300
     P_CPUFREQ_GET_CLUSTER_HZ = 0x1301
@@ -1477,6 +1478,9 @@ class AuraProxy(Reloadable):
         return self.request(self.P_DAPF_INIT_ALL)
     def dapf_init(self, path, index=1):
         return self.request(self.P_DAPF_INIT, path, index)
+    def dapf_init_t8132_halted(self, path, index=1):
+        """The T8132 DAPF bank of a consumer the caller found halted (the J715 AOP; dapf_init refuses T8132)."""
+        return self.request(self.P_DAPF_INIT_T8132_HALTED, path, index)
 
     def cpufreq_init(self):
         return self.request(self.P_CPUFREQ_INIT)
